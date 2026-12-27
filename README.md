@@ -20,6 +20,8 @@ testing, and measured performance.
 - Optional partitioned Parquet ingestion and causal snapshot replay
 - Liquidity-weighted SVI calibration, bid/mid/ask IV, and surface diagnostics
 - Portfolio Greeks, scenario shocks, P&L attribution, and risk limits
++- [Bounded working arrays for large hedge grids](BENCHMARKS.md#hedge-market-preparation),
++  with whole-grid evaluation retained for smaller or numerically sensitive inputs
 - Independent binomial reference for European and American exercise with
   discrete cash dividends
 - Regression, finite-difference, parity, monotonicity, randomized invariant,

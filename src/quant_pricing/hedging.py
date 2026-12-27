@@ -17,12 +17,18 @@ from typing import Literal, TypeAlias
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy import special
 
 from quant_pricing.black_scholes import OptionType, value_and_greeks
 from quant_pricing.exceptions import InputValidationError
 
 FloatArray: TypeAlias = NDArray[np.float64]
 IntArray: TypeAlias = NDArray[np.int64]
+
+# A 32k-cell scratch target trades dispatch overhead against temporary storage.
+# Require eight budgets: roughly 64 MB of measured whole-grid working storage.
+# Slabbing prioritizes memory savings; smaller grids can lose to dispatch overhead.
+_VALUATION_SLAB_CELLS = 32_768
 
 
 def _finite(value: object, name: str) -> None:
@@ -138,6 +144,52 @@ class HedgeCosts:
             )
 
 
+def _valuation_slab_rows(contract: HedgeContract, prices: FloatArray) -> int:
+    rows, paths = int(prices.shape[0]), int(prices.shape[1])
+    slab_rows = max(1, _VALUATION_SLAB_CELLS // paths)
+    if (
+        prices.size < 8 * _VALUATION_SLAB_CELLS
+        # Very wide rows may exceed the budget; still avoid almost-full slabs.
+        or rows < 4 * slab_rows
+        or np.geterr()["under"] != "ignore"
+        # scipy-stubs says "ignored", but SciPy returns "ignore".
+        or str(special.geterr()["underflow"]) != "ignore"
+    ):
+        return rows
+    # Preserve arithmetic and error ordering for other Real implementations.
+    if any(
+        type(value) not in (int, float)
+        for value in (
+            contract.strike,
+            contract.maturity,
+            contract.rate,
+            contract.dividend_yield,
+            contract.model_volatility,
+        )
+    ):
+        return rows
+    # Outside this conservative domain, a late price failure may precede an
+    # early unused-Greek overflow. NumPy and SciPy underflow handling likewise
+    # needs whole-grid operation order and notification multiplicity.
+    if not (
+        1e-50 <= contract.strike <= 1e50
+        and 1e-50 <= contract.maturity <= 1e50
+        and abs(contract.rate) <= 1e50
+        and abs(contract.dividend_yield) <= 1e50
+        and abs(contract.rate * contract.maturity) <= 100.0
+        and abs(contract.dividend_yield * contract.maturity) <= 100.0
+        and (
+            contract.model_volatility == 0.0
+            or 1e-50 <= contract.model_volatility <= 1e50
+        )
+        and np.min(prices) >= 1e-50
+        and np.max(prices) <= 1e50
+    ):
+        return rows
+    # Never split a path row; one very wide row may exceed the cell target.
+    return slab_rows
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedMarket:
     """Owned immutable spots and BSM marks, with exact pricing-input identity.
@@ -164,29 +216,47 @@ class PreparedMarket:
         times = np.linspace(0.0, contract.maturity, prices.shape[0], dtype=np.float64)
         if np.any(np.diff(times) <= 0):
             raise InputValidationError("elapsed time grid must be strictly increasing")
+        raw_marks: float | FloatArray
+        raw_deltas: float | FloatArray
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
-                valuation = value_and_greeks(
-                    contract.kind,
-                    prices,
-                    contract.strike,
-                    (contract.maturity - times)[:, None],
-                    contract.rate,
-                    contract.model_volatility,
-                    contract.dividend_yield,
-                )
+                remaining = (contract.maturity - times)[:, None]
+                slab_rows = _valuation_slab_rows(contract, prices)
+                if slab_rows < prices.shape[0]:
+                    slab_marks = np.empty_like(prices)
+                    slab_deltas = np.empty_like(prices)
+                for start in range(0, prices.shape[0], slab_rows):
+                    slab = slice(start, start + slab_rows)
+                    valuation = value_and_greeks(
+                        contract.kind,
+                        prices[slab],
+                        contract.strike,
+                        remaining[slab],
+                        contract.rate,
+                        contract.model_volatility,
+                        contract.dividend_yield,
+                    )
+                    if slab_rows == prices.shape[0]:
+                        raw_marks = valuation.price
+                        raw_deltas = valuation.greeks.delta
+                    else:
+                        slab_marks[slab] = valuation.price
+                        slab_deltas[slab] = valuation.greeks.delta
+                    del valuation
+                if slab_rows < prices.shape[0]:
+                    raw_marks, raw_deltas = slab_marks, slab_deltas
         except (FloatingPointError, OverflowError) as error:
             raise InputValidationError(
                 "market valuation exceeds numerical range"
             ) from error
-        marks = _array(valuation.price, "marks")
+        marks = _array(raw_marks, "marks")
         if np.any(marks < 0):
             raise InputValidationError("option marks must be nonnegative")
         object.__setattr__(self, "contract", contract)
         object.__setattr__(self, "spots", prices)
         object.__setattr__(self, "times", _frozen(times))
         object.__setattr__(self, "marks", _frozen(marks))
-        deltas = _array(valuation.greeks.delta, "deltas")
+        deltas = _array(raw_deltas, "deltas")
         object.__setattr__(self, "deltas", _frozen(deltas))
 
 

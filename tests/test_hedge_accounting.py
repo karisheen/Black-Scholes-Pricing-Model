@@ -1,11 +1,16 @@
 """Independent economic regressions for the synthetic self-financing ledger."""
 
-from dataclasses import replace
+import warnings
+from dataclasses import fields, replace
+from fractions import Fraction
+from io import StringIO
 from math import erf, exp, expm1, log, sqrt
 
 import numpy as np
 import pytest
+from scipy import special
 
+import quant_pricing.hedging as hedging
 from quant_pricing.exceptions import InputValidationError
 from quant_pricing.hedging import (
     HedgeContract,
@@ -527,6 +532,10 @@ def test_market_owns_frozen_data_and_rejects_pricing_mismatch() -> None:
         assert not array.flags.writeable
         with pytest.raises(ValueError):
             array.flat[0] = 0.0
+        with pytest.raises(ValueError):
+            array.setflags(write=True)
+        with pytest.raises(ValueError):
+            array.reshape(-1).setflags(write=True)
     with pytest.raises(InputValidationError):
         simulate_hedge(
             replace(contract, strike=101.0), market, HedgePolicy("none"), HedgeCosts()
@@ -566,6 +575,293 @@ def test_periodic_cadence_rebalances_at_scheduled_step_not_intervening_steps() -
     assert result.hedge_pnl[0] == pytest.approx(-30.0)
     assert result.final_pnl[0] == pytest.approx(-30.0)
     assert result.trade_count[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("shape", "budget", "bounded"),
+    [
+        ((255, 1024), 32_768, False),
+        ((256, 1024), 32_768, True),
+        ((129, 2048), 32_768, True),
+        ((31, 32), 128, False),
+        ((32, 32), 128, True),
+        ((35, 29), 128, False),
+        ((36, 29), 128, True),
+        ((7, 137), 128, False),
+        ((8, 137), 128, True),
+        ((3, 353), 128, False),
+        ((4, 353), 128, True),
+    ],
+)
+@pytest.mark.parametrize("kind", ["call", "put"])
+def test_market_valuation_uses_bounded_whole_rows_without_changing_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: tuple[int, int],
+    budget: int,
+    bounded: bool,
+    kind: str,
+) -> None:
+    contract = HedgeContract(kind, 100.0, 1.0, 0.2, rate=-0.02, dividend_yield=0.03)
+    # Fortran-ordered caller data must still produce contiguous owned slabs.
+    spots = np.asfortranarray(
+        80.0 + np.arange(shape[0] * shape[1]).reshape(shape) % 41.0
+    )
+    with monkeypatch.context() as direct:
+        direct.setattr(hedging, "_VALUATION_SLAB_CELLS", spots.size)
+        expected = prepare_market(contract, spots)
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", budget)
+    whole_valuation = hedging.value_and_greeks
+    batches: list[tuple[int, int]] = []
+
+    def observe(
+        option_type: str,
+        spot: np.ndarray,
+        strike: float,
+        maturity: np.ndarray,
+        rate: float,
+        volatility: float,
+        dividend_yield: float,
+    ) -> object:
+        assert spot.flags.c_contiguous
+        batches.append(spot.shape)
+        return whole_valuation(
+            option_type, spot, strike, maturity, rate, volatility, dividend_yield
+        )
+
+    monkeypatch.setattr(hedging, "value_and_greeks", observe)
+    actual = prepare_market(contract, spots)
+    if bounded:
+        rows = max(1, budget // shape[1])
+        assert batches == [
+            (min(rows, shape[0] - start), shape[1])
+            for start in range(0, shape[0], rows)
+        ]
+    else:
+        assert batches == [shape]
+    for name in ("spots", "times", "marks", "deltas"):
+        array = getattr(actual, name)
+        reference = getattr(expected, name)
+        assert array.shape == reference.shape
+        assert array.tobytes() == reference.tobytes()
+        with pytest.raises(ValueError):
+            array.flat[0] = 0.0
+        with pytest.raises(ValueError):
+            array.setflags(write=True)
+        with pytest.raises(ValueError):
+            array.reshape(-1).setflags(write=True)
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize("volatility", [0.0, 0.2])
+@pytest.mark.parametrize("maturity", [1.0, 1e-12])
+def test_slab_expiry_atm_neighbors_and_threshold_ledgers_match_whole_grid(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    volatility: float,
+    maturity: float,
+) -> None:
+    contract = HedgeContract(kind, 100.0, maturity, volatility)
+    spots = np.tile(
+        [80.0, np.nextafter(100.0, 0.0), 100.0, np.nextafter(100.0, np.inf), 120.0],
+        (19, 1),
+    )
+    expected = prepare_market(contract, spots)
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 10)
+    actual = prepare_market(contract, spots)
+    assert actual.marks.tobytes() == expected.marks.tobytes()
+    assert actual.deltas.tobytes() == expected.deltas.tobytes()
+    sign = 1.0 if kind == "call" else -1.0
+    np.testing.assert_array_equal(
+        actual.marks[-1], np.maximum(sign * (spots[-1] - 100.0), 0.0)
+    )
+    np.testing.assert_array_equal(
+        actual.deltas[-1],
+        [0.0, 0.0, 0.5, 1.0, 1.0] if kind == "call" else [-1.0, -1.0, -0.5, 0.0, 0.0],
+    )
+    threshold = abs(expected.deltas[0, 2])
+    for boundary in (
+        np.nextafter(threshold, 0.0),
+        threshold,
+        np.nextafter(threshold, np.inf),
+    ):
+        policy = HedgePolicy("threshold", threshold=boundary)
+        reference = simulate_hedge(
+            contract, expected, policy, HedgeCosts(1.0, 2.0, 3.0), trace_path=2
+        )
+        result = simulate_hedge(
+            contract, actual, policy, HedgeCosts(1.0, 2.0, 3.0), trace_path=2
+        )
+        for field in fields(result):
+            if field.name == "ledger":
+                assert result.ledger == reference.ledger
+            else:
+                assert (
+                    getattr(result, field.name).tobytes()
+                    == getattr(reference, field.name).tobytes()
+                )
+        assert (result.ledger[0].hedge_trade != 0.0) == (threshold > boundary)
+
+
+@pytest.mark.parametrize(
+    ("late_spot", "message"),
+    [
+        (1e308, "discounted spot exceeds float range"),
+        (1.0, "market valuation exceeds numerical range"),
+        (0.0, "spots must be strictly positive"),
+        (float("nan"), "spots must be finite"),
+    ],
+)
+def test_slab_candidate_preserves_price_before_greek_failure_order(
+    monkeypatch: pytest.MonkeyPatch, late_spot: float, message: str
+) -> None:
+    contract = HedgeContract("call", 1e308, 2.0, 0.2, dividend_yield=-1.0)
+    spots = np.ones((19, 29))
+    # A later slab still has one year left, so exp(1) * 1e308 overflows.
+    spots[9, -1] = late_spot
+    with pytest.raises(InputValidationError, match=message) as expected:
+        prepare_market(contract, spots)
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 64)
+    with pytest.raises(InputValidationError, match=message) as actual:
+        prepare_market(contract, spots)
+    assert str(actual.value) == str(expected.value)
+    assert type(actual.value.__cause__) is type(expected.value.__cause__)
+    assert str(actual.value.__cause__) == str(expected.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("strike", np.float64(100.0)),
+        ("maturity", np.float64(1.0)),
+        ("model_volatility", Fraction(1, 5)),
+        ("rate", np.int64(0)),
+        ("dividend_yield", np.float64(0.0)),
+        ("strike", 1e-51),
+        ("strike", 1e51),
+        ("maturity", 1e-51),
+        ("maturity", 1e51),
+        ("model_volatility", 1e-51),
+        ("model_volatility", 1e51),
+        ("rate", 101.0),
+        ("dividend_yield", 101.0),
+    ],
+)
+def test_slab_candidate_preserves_unusual_scalars_and_extreme_bounds(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    contract = replace(HedgeContract("call", 100.0, 1.0, 0.2), **{field: value})
+    spots = np.full((19, 29), 100.0)
+
+    def observe() -> tuple[object, ...]:
+        try:
+            market = prepare_market(contract, spots)
+        except (InputValidationError, TypeError) as error:
+            return type(error), str(error), type(error.__cause__), str(error.__cause__)
+        return market.marks.tobytes(), market.deltas.tobytes()
+
+    expected = observe()
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 64)
+    assert observe() == expected
+
+
+def test_slab_candidate_rejects_collapsed_time_grid_before_valuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = HedgeContract(
+        "call", 100.0, float.fromhex("0x0.0000000000001p-1022"), 0.2
+    )
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 64)
+    with pytest.raises(
+        InputValidationError, match="elapsed time grid must be strictly increasing"
+    ):
+        prepare_market(contract, np.full((19, 29), 100.0))
+
+
+@pytest.mark.parametrize("mode", ["call", "log", "warn", "raise", "print"])
+def test_slab_candidate_preserves_underflow_notifications(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    contract = HedgeContract("call", 100.0, 1.0, 0.2, dividend_yield=0.1)
+    spots = np.full((19, 29), 100.0 * exp(-7.43))
+
+    def observe() -> tuple[object, ...]:
+        callbacks: list[tuple[str, int]] = []
+        log_output = StringIO()
+
+        def callback(error: str, flag: int) -> None:
+            callbacks.append((error, flag))
+
+        previous = np.geterrcall()
+        np.seterrcall(log_output if mode == "log" else callback)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with np.errstate(under=mode):
+                    try:
+                        market = prepare_market(contract, spots)
+                        outcome = (market.marks.tobytes(), market.deltas.tobytes())
+                    except InputValidationError as error:
+                        outcome = (str(error), str(error.__cause__))
+            printed = capfd.readouterr()
+            return (
+                outcome,
+                callbacks,
+                log_output.getvalue(),
+                [(item.category, str(item.message)) for item in caught],
+                printed.out,
+                printed.err,
+            )
+        finally:
+            np.seterrcall(previous)
+
+    expected = observe()
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 64)
+    assert observe() == expected
+    if mode == "raise":
+        assert expected[0][0] == "market valuation exceeds numerical range"
+    else:
+        assert any(expected[1:])
+
+
+@pytest.mark.parametrize("mode", ["warn", "raise"])
+def test_slab_candidate_preserves_scipy_underflow_notifications(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    contract = HedgeContract("call", 100.0, 1.0, 0.05)
+    spots = np.full((4, 32_768), 100.0)
+    spots[:2, 0] = 1.0
+
+    def observe() -> tuple[object, ...]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with (
+                np.errstate(divide="warn", over="warn", under="ignore", invalid="warn"),
+                special.errstate(underflow=mode),
+            ):
+                try:
+                    market = prepare_market(contract, spots)
+                    outcome = (market.marks.tobytes(), market.deltas.tobytes())
+                except special.SpecialFunctionError as error:
+                    outcome = (type(error), str(error))
+        return (
+            outcome,
+            [
+                (item.filename, item.lineno, item.category, str(item.message))
+                for item in caught
+            ],
+        )
+
+    with monkeypatch.context() as direct:
+        direct.setattr(hedging, "_VALUATION_SLAB_CELLS", spots.size)
+        expected = observe()
+    monkeypatch.setattr(hedging, "_VALUATION_SLAB_CELLS", 16_384)
+    assert observe() == expected
+    if mode == "raise":
+        assert expected[0][0] is special.SpecialFunctionError
+    else:
+        assert len({(item[0], item[1]) for item in expected[1]}) > 1
 
 
 def test_nonfinite_economic_outputs_raise_instead_of_silent_fill() -> None:
