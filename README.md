@@ -20,8 +20,8 @@ testing, and measured performance.
 - Optional partitioned Parquet ingestion and causal snapshot replay
 - Liquidity-weighted SVI calibration, bid/mid/ask IV, and surface diagnostics
 - Portfolio Greeks, scenario shocks, P&L attribution, and risk limits
-+- [Bounded working arrays for large hedge grids](BENCHMARKS.md#hedge-market-preparation),
-+  with whole-grid evaluation retained for smaller or numerically sensitive inputs
+- [Bounded working arrays for large hedge grids](BENCHMARKS.md#hedge-market-preparation),
+  with whole-grid evaluation retained for smaller or numerically sensitive inputs
 - Independent binomial reference for European and American exercise with
   discrete cash dividends
 - Regression, finite-difference, parity, monotonicity, randomized invariant,
@@ -92,11 +92,11 @@ Success returns volatility, iteration count, residual, normalized residual,
 termination reason, final bracket, and the repriced value. Bound violations,
 infinite-volatility limits, bracket failures, and iteration failures are
 distinct exceptions.
-+
-+Ordinary scalar spot and Black-76 solves reuse discounted log terms within
-+one solve. Extreme inputs and observable floating-point error modes retain
-+the general pricing path. See [IV benchmarks](BENCHMARKS.md#scalar-inversion)
-+for the isolated solver and an offline quote report.
+
+Ordinary scalar spot and Black-76 solves reuse discounted log terms within
+one solve. Extreme inputs and observable floating-point error modes retain
+the general pricing path. See [IV benchmarks](BENCHMARKS.md#scalar-inversion)
+for the isolated solver and an offline quote report.
 
 Price convergence combines an absolute tolerance with a relative tolerance
 times a no-arbitrage-bound-derived monetary scale. The default absolute
