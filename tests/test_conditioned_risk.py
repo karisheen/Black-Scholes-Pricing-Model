@@ -6,7 +6,7 @@ Inputs are the exact binary floats, not their shortened decimal representations.
 """
 
 import math
-from decimal import Decimal, localcontext
+from decimal import Context, Decimal, localcontext
 from functools import cache, lru_cache
 
 import pytest
@@ -17,6 +17,7 @@ from quant_pricing.risk import advanced_greeks
 _FIRST = ("delta", "gamma", "vega", "theta", "rho")
 _HIGHER = ("vanna", "volga", "charm", "speed", "color")
 _RELATIVE_BUDGET = Decimal("1e-10")
+_PRICE_BUDGET = Decimal("2e-11")
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
 _HALF = Decimal("0.5")
@@ -25,8 +26,7 @@ _HALF = Decimal("0.5")
 @lru_cache(maxsize=2)
 def _normalizer(precision):
     """Compute 1/sqrt(2*pi) by quadratically convergent arithmetic-geometric mean."""
-    with localcontext() as context:
-        context.prec = precision + 12
+    with localcontext(Context(prec=precision + 12)):
         a, b, t, p = _ONE, _ONE / Decimal(2).sqrt(), Decimal("0.25"), _ONE
         for _ in range(precision.bit_length() + 1):
             next_a = (a + b) / 2
@@ -47,12 +47,12 @@ def _normal(x, precision, *, cdf):
     factor = _normalizer(precision)
     if not cdf:
         return (-x * x / 2).exp() * factor
-    assert abs(x) < 16, "normal integral reference requires a bounded argument"
-    # Integrate exp(-u*u/2) term by term. The guard precision covers the
-    # alternating-series cancellation at |x|=12 and the small tail itself.
+    assert abs(x) < 40, "normal integral reference requires a bounded argument"
+    # Integrate exp(-u*u/2) term by term. The reference chooses precision
+    # for both alternating-series cancellation and the small tail itself.
     term = total = x
     cutoff = Decimal(10) ** (-precision + 8)
-    for n in range(1, 4 * precision):
+    for n in range(1, 6 * precision):
         term *= -x * x / (2 * n)
         increment = term / (2 * n + 1)
         total += increment
@@ -141,10 +141,18 @@ def _reference(kind, binary_inputs, *, higher=False):
     # Resolving the tiny ATM volga requires preserving O(sigma**2) changes
     # in vega before differentiating with respect to sigma.
     precision = 460 if binary_inputs[4] < 1e-100 else 110
-    with localcontext() as context:
-        context.prec = precision
+    with localcontext(Context(prec=precision)) as context:
         inputs = tuple(Decimal.from_float(value) for value in binary_inputs)
         width, first, second = _geometry(inputs)
+        distance = max(abs(first), abs(second))
+        if distance < 40:
+            # The integral series loses about d**2/(2*ln(10)) digits,
+            # and the complementary tail is equally small.
+            precision = max(
+                precision, math.ceil(float(distance**2) / math.log(10)) + 80
+            )
+            context.prec = precision
+            width, first, second = _geometry(inputs)
         values = _first(kind, inputs, precision, ("price", *_FIRST))
         values.update(d1=first, d2=second)
         if higher:
@@ -185,14 +193,60 @@ def _assert_reference(actual, expected, name, scale=None):
     scale = abs(expected) if scale is None else max(abs(expected), scale)
     # No unit-sized absolute floor and no inverse-width allowance. ULPs only
     # account for final binary64 rounding, including a subnormal reference.
-    budget = _RELATIVE_BUDGET * scale + 8 * Decimal.from_float(
-        math.ulp(float(expected))
-    )
+    relative_budget = _PRICE_BUDGET if name == "price" else _RELATIVE_BUDGET
+    budget = relative_budget * scale + 8 * Decimal.from_float(math.ulp(float(expected)))
     error = abs(Decimal.from_float(actual) - expected)
     assert error <= budget, (
         f"{name}: actual={actual!r}, reference={expected}, "
         f"error={error}, budget={budget}"
     )
+
+
+def _carry_case(spot, strike, time, dividend, fraction, distance):
+    """Choose a carry residual, then round each market input independently."""
+    with localcontext(Context(prec=110)):
+        asset, exercise, expiry, yield_ = (
+            Decimal.from_float(float(value)) for value in (spot, strike, time, dividend)
+        )
+        money = (asset / exercise).ln()
+        rate = float(yield_ - (1 - Decimal.from_float(fraction)) * money / expiry)
+        residual = money + (Decimal.from_float(rate) - yield_) * expiry
+        volatility = float(abs(residual) / Decimal.from_float(distance) / expiry.sqrt())
+    return spot, strike, time, rate, volatility, dividend
+
+
+_CARRY_CASES = [
+    pytest.param(
+        (70.0, 100.0, 1.0, 0.3566392728775891, 1.550915701883158e-06, 0.0),
+        id="carry-tail-witness",
+    ),
+    pytest.param(
+        _carry_case(70.0, 100.0, 0.7, 0.025, 2.0**-13, 8.0),
+        id="carry-wide-handoff",
+    ),
+    pytest.param(
+        _carry_case(140.0, 100.0, 1.3, -0.015, 0.25, 10.0),
+        id="carry-negative-rate",
+    ),
+    pytest.param(
+        _carry_case(70.0, 100.0, 0.7, 0.025, 2.0**-40, 6.0),
+        id="carry-narrow-decimal",
+    ),
+    *[
+        pytest.param(
+            _carry_case(
+                math.ldexp(70.0, exponent),
+                math.ldexp(100.0, exponent),
+                0.7,
+                0.025,
+                2.0**-13,
+                12.0,
+            ),
+            id=f"carry-scale-{exponent}",
+        )
+        for exponent in (-300, 300)
+    ],
+]
 
 
 _STRIKE = 256.0
@@ -243,7 +297,7 @@ _TINY_CASES = [
 ]
 
 
-@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES])
+@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES, *_CARRY_CASES])
 def test_conditioned_standardized_terms(inputs):
     reference = _reference("call", inputs)
     first, second = d1_d2(*inputs)
@@ -252,14 +306,14 @@ def test_conditioned_standardized_terms(inputs):
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))
-@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES])
+@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES, *_CARRY_CASES])
 def test_conditioned_price(kind, inputs):
     reference = _reference(kind, inputs)
     _assert_reference(price(kind, *inputs), reference["price"], "price")
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))
-@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES])
+@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES, *_CARRY_CASES])
 def test_conditioned_first_greeks(kind, inputs):
     reference = _reference(kind, inputs)
     actual = greeks(kind, *inputs)
@@ -269,7 +323,7 @@ def test_conditioned_first_greeks(kind, inputs):
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))
-@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES])
+@pytest.mark.parametrize("inputs", [*_CASES, *_TINY_CASES, *_CARRY_CASES])
 def test_conditioned_higher_greeks_from_first_partials(kind, inputs):
     reference = _reference(kind, inputs, higher=True)
     actual = advanced_greeks(kind, *inputs)

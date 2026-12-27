@@ -18,6 +18,7 @@ from quant_pricing.hedging import (
     simulate_hedge,
 )
 from quant_pricing.risk import advanced_greeks
+from test_conditioned_risk import _assert_reference, _reference
 
 _PI = Decimal(
     "3.141592653589793238462643383279502884197169399375105820974944592307816406286"
@@ -354,3 +355,30 @@ def test_discount_boundary_keeps_the_original_overflow_error(
         pytest.raises(FloatingPointError, match="overflow"),
     ):
         greeks("call", 0.25, 0.25, 1.0, volatility=0.3, **rates)
+
+
+@pytest.mark.parametrize("consumer", (greeks, value_and_greeks, advanced_greeks))
+def test_overflowing_rate_difference_recovers_finite_calendar_risk(consumer):
+    inputs = (1.0, math.exp(7), 1e-308, 1e308, 1e154, -1e308)
+    # This oracle differentiates Decimal first partials at exact binary inputs;
+    # it never forms the overflowing binary64 difference r-q.
+    reference = _reference("call", inputs, higher=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with np.errstate(over="warn", invalid="warn", divide="warn", under="ignore"):
+            result = consumer("call", *inputs)
+    assert caught
+    assert all(issubclass(item.category, RuntimeWarning) for item in caught)
+    assert any("overflow" in str(item.message) for item in caught)
+    risks = result.greeks if consumer is value_and_greeks else result
+    fields = ("theta", "charm", "color") if consumer is advanced_greeks else ("theta",)
+    for name in fields:
+        expected = reference[name]
+        assert math.isfinite(float(expected)) and expected != 0
+        # Use the strict price budget for each finite calendar derivative.
+        _assert_reference(getattr(risks, name), expected, "price")
+    with (
+        np.errstate(over="raise"),
+        pytest.raises(FloatingPointError, match="overflow"),
+    ):
+        consumer("call", *inputs)

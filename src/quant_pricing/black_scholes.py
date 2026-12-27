@@ -7,6 +7,7 @@ be scalars or NumPy-broadcastable arrays.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
@@ -16,13 +17,21 @@ from numpy.typing import ArrayLike, NDArray
 from scipy import special
 from scipy.special import ndtr
 
-from quant_pricing._black import black_price, intrinsic, log_forward
+from quant_pricing._black import (
+    black_price,
+    intrinsic,
+    log_forward,
+    precise_standardized,
+)
 from quant_pricing.exceptions import InputValidationError
 
 FloatArray: TypeAlias = NDArray[np.float64]
 NumericResult: TypeAlias = float | FloatArray
 _LOG_SQRT_TWO_PI = 0.5 * np.log(2.0 * np.pi)
 _LOG_FLOAT_MAX = np.log(np.finfo(np.float64).max)
+_LOG_TWO = np.log(2.0)
+_TINY_GEOMETRY_LIMIT = 2.0**-768
+_TINY_GEOMETRY_SCALE_EXPONENT = 512
 
 
 class OptionType(str, Enum):
@@ -175,17 +184,119 @@ def _total_volatility(inputs: _Inputs) -> FloatArray:
 
 
 def _standardized_terms(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
-    return _standardized_log_terms(
-        log_forward(
-            inputs.spot,
-            inputs.strike,
-            inputs.time_to_expiry,
-            inputs.rate,
-            inputs.dividend_yield,
-            report_underflow=True,
-        ),
-        _total_volatility(inputs),
+    x = log_forward(
+        inputs.spot,
+        inputs.strike,
+        inputs.time_to_expiry,
+        inputs.rate,
+        inputs.dividend_yield,
+        report_underflow=True,
     )
+    width = _total_volatility(inputs)
+    first, second = _standardized_log_terms(x, width)
+    return _repair_standardized(inputs, width, first, second)
+
+
+def _repair_standardized(
+    inputs: _Inputs, width: FloatArray, first: FloatArray, second: FloatArray
+) -> tuple[FloatArray, FloatArray]:
+    """Recover drift zeros and tiny geometry from the original inputs."""
+    with np.errstate(under="ignore", invalid="ignore"):
+        repair = (
+            (inputs.time_to_expiry > 0.0)
+            & (width > 0.0)
+            & np.isfinite(width)
+            & (
+                (np.minimum(np.abs(first), np.abs(second)) <= width * 2.0**-12)
+                | (width < np.finfo(np.float64).tiny)
+                | (
+                    (inputs.spot == inputs.strike)
+                    & (inputs.rate != inputs.dividend_yield)
+                    & (width < _TINY_GEOMETRY_LIMIT)
+                )
+            )
+        )
+    if np.any(repair):
+        first, second = first.copy(), second.copy()
+        for index in np.flatnonzero(repair):
+            first.flat[index], second.flat[index] = precise_standardized(
+                float(inputs.spot.flat[index]),
+                float(inputs.strike.flat[index]),
+                float(inputs.time_to_expiry.flat[index]),
+                float(inputs.rate.flat[index]),
+                float(inputs.volatility.flat[index]),
+                float(inputs.dividend_yield.flat[index]),
+            )
+    return first, second
+
+
+def _scaled_tiny_product(left: float, right: float) -> float:
+    """Multiply after an exact exponent transfer, retaining tiny operands."""
+    left_fraction, left_exponent = math.frexp(left)
+    right_fraction, right_exponent = math.frexp(right)
+    return math.ldexp(
+        left_fraction * right_fraction,
+        left_exponent + right_exponent + _TINY_GEOMETRY_SCALE_EXPONENT,
+    )
+
+
+def _tiny_spot_geometry(
+    inputs: _Inputs,
+    log_spot: FloatArray,
+    log_strike: FloatArray,
+    x: FloatArray,
+    width: FloatArray | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray | None]:
+    """Transfer tiny equal-asset geometry into the monetary log scale."""
+    if width is not None and np.min(width, initial=np.inf) >= _TINY_GEOMETRY_LIMIT:
+        return log_spot, log_strike, x, width
+    tiny = np.finfo(np.float64).tiny
+    repair = (
+        (inputs.spot == inputs.strike)
+        & (inputs.time_to_expiry > 0.0)
+        & (np.abs(x) < _TINY_GEOMETRY_LIMIT)
+    )
+    if width is None:
+        repair &= (inputs.rate != inputs.dividend_yield) & (np.abs(x) < tiny)
+    else:
+        repair &= (width < _TINY_GEOMETRY_LIMIT) & (
+            ((width > 0.0) & (width < tiny))
+            | ((inputs.rate != inputs.dividend_yield) & (np.abs(x) < tiny))
+        )
+    if np.any(repair):
+        log_spot, log_strike, x = log_spot.copy(), log_strike.copy(), x.copy()
+        if width is not None:
+            width = width.copy()
+        for index in np.flatnonzero(repair):
+            time = float(inputs.time_to_expiry.flat[index])
+            carry = float(inputs.rate.flat[index]) - float(
+                inputs.dividend_yield.flat[index]
+            )
+            shift = _TINY_GEOMETRY_SCALE_EXPONENT
+            # A computed zero width stays deterministic, even if the original
+            # positive volatility would survive an exponent transfer.
+            if width is None or width.flat[index] == 0.0:
+                carry_fraction, carry_exponent = math.frexp(carry)
+                time_fraction, time_exponent = math.frexp(time)
+                exponent = carry_exponent + time_exponent
+                # The original product can lie far below the subnormal range.
+                # Keep its scaled magnitude near 2**-512 or larger without
+                # making nonlinear corrections significant.
+                shift = max(shift, -_TINY_GEOMETRY_SCALE_EXPONENT - exponent)
+                x.flat[index] = math.ldexp(
+                    carry_fraction * time_fraction, exponent + shift
+                )
+            else:
+                x.flat[index] = _scaled_tiny_product(carry, time)
+                width.flat[index] = _scaled_tiny_product(
+                    float(inputs.volatility.flat[index]), math.sqrt(time)
+                )
+            # Both x and width remain tiny after transfer. Nonlinear corrections
+            # are negligible, while monetary products retain the original scale.
+            monetary_shift = shift * _LOG_TWO
+            log_spot.flat[index] -= monetary_shift
+            log_strike.flat[index] -= monetary_shift
+    return log_spot, log_strike, x, width
 
 
 def _standardized_log_terms(
@@ -230,8 +341,29 @@ def _scaled_normal(
     multiplier: FloatArray | None = None,
     *,
     tail_cutoff: float = -35.0,
+    probability: FloatArray | None = None,
 ) -> FloatArray:
     """Recover scaled tails without changing ordinary arithmetic or its errors."""
+    if multiplier is not None and probability is not None and np.any(np.isinf(value)):
+        overflowed = (
+            np.isinf(value)
+            & np.isfinite(log_scale)
+            & np.isfinite(multiplier)
+            & (multiplier != 0.0)
+            & (probability > 0.0)
+            & (probability < 1.0)
+        )
+        if np.any(overflowed):
+            # The direct multiplication has already reported its overflow.
+            # Only interior probabilities can rescue that intermediate: retain
+            # saturated infinities and inf*0 diagnostics at discount boundaries.
+            with np.errstate(over="ignore", under="ignore"):
+                replacement = np.exp(
+                    log_scale[overflowed]
+                    + np.log(np.abs(multiplier[overflowed]))
+                    + np.log(np.asarray(probability)[overflowed])
+                )
+                value[overflowed] = np.copysign(replacement, multiplier[overflowed])
     repair = np.abs(value) < np.finfo(np.float64).tiny
     if argument is not None:
         repair |= argument < tail_cutoff
@@ -404,7 +536,10 @@ def price_bounds(
         inputs.rate,
         inputs.dividend_yield,
     )
-    lower = intrinsic(kind is OptionType.CALL, log_spot, log_strike, x)
+    lower_spot, lower_strike, lower_x, _ = _tiny_spot_geometry(
+        inputs, log_spot, log_strike, x
+    )
+    lower = intrinsic(kind is OptionType.CALL, lower_spot, lower_strike, lower_x)
     expiry_payoff = np.maximum(
         inputs.spot - inputs.strike
         if kind is OptionType.CALL
@@ -432,8 +567,8 @@ def price(
     """Price a European call or put under Black-Scholes-Merton.
 
     At expiry the exact intrinsic payoff is returned. At zero volatility the
-    discounted deterministic payoff is returned. All other inputs use stable
-    log-CDF tail calculations to reduce cancellation error.
+    discounted deterministic payoff is returned. All other inputs combine
+    intrinsic value with normalized time value to reduce cancellation error.
     """
 
     kind = OptionType.parse(option_type)
@@ -459,6 +594,11 @@ def _price_from_inputs(kind: OptionType, inputs: _Inputs) -> NumericResult:
         report_underflow=True,
     )
     width = _total_volatility(inputs)
+    log_spot, log_strike, x, scaled_width = _tiny_spot_geometry(
+        inputs, log_spot, log_strike, x, width
+    )
+    assert scaled_width is not None
+    width = scaled_width
     first, second = _standardized_log_terms(x, width)
     result = black_price(
         kind is OptionType.CALL, log_spot, log_strike, x, width, first, second
@@ -603,6 +743,7 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
 
     if has_regular:
         first, second = _standardized_log_terms(x, total_volatility)
+        first, second = _repair_standardized(inputs, total_volatility, first, second)
         first = np.where(regular, first, 0.0)
         second = np.where(regular, second, 0.0)
         safe_time = np.where(regular, inputs.time_to_expiry, 1.0)
@@ -666,6 +807,7 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             log_strike,
             second_argument,
             inputs.rate,
+            probability=rate_probability,
         )
         yield_leg = _scaled_normal(
             np.asarray(
@@ -676,6 +818,7 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             log_spot,
             first_argument,
             inputs.dividend_yield,
+            probability=yield_probability,
         )
         regular_theta = np.asarray(
             common_theta - rate_leg + yield_leg
@@ -826,6 +969,11 @@ def _scalar_valuation(
     second = scaled - 0.5 * width
     if abs(first) > 20.0 or abs(second) > 20.0:
         return None
+    if min(abs(first), abs(second)) <= width * 2.0**-12:
+        precise_first, precise_second = precise_standardized(
+            spot, strike, time, rate, volatility, dividend_yield
+        )
+        first, second = np.float64(precise_first), np.float64(precise_second)
 
     log_s = np.log(s)
     log_spot = log_s - q * t

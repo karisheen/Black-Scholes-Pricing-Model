@@ -15,12 +15,15 @@ from numpy.typing import ArrayLike
 
 from quant_pricing._black import black_price, intrinsic, log_forward
 from quant_pricing.black_scholes import (
+    _LOG_TWO,
+    _TINY_GEOMETRY_SCALE_EXPONENT,
     FloatArray,
     NumericResult,
     OptionType,
     _as_float_array,
     _scalar_lognormal_domain,
     _ScalarLognormal,
+    _scaled_tiny_product,
     _standardized_log_terms,
     _to_public,
 )
@@ -65,6 +68,20 @@ def _inputs(
         total_vol = sigma * np.sqrt(t)
     zeros = np.zeros_like(t)
     x = log_forward(f, k, t, zeros, zeros)
+    if np.min(total_vol, initial=np.inf) < np.finfo(np.float64).tiny:
+        tiny_width = (
+            (f == k) & (total_vol > 0.0) & (total_vol < np.finfo(np.float64).tiny)
+        )
+        if np.any(tiny_width):
+            total_vol = np.asarray(total_vol).copy()
+            log_df, log_dk = np.asarray(log_df).copy(), np.asarray(log_dk).copy()
+            for index in np.flatnonzero(tiny_width):
+                total_vol.flat[index] = _scaled_tiny_product(
+                    float(sigma.flat[index]), math.sqrt(float(t.flat[index]))
+                )
+            monetary_shift = _TINY_GEOMETRY_SCALE_EXPONENT * _LOG_TWO
+            log_df[tiny_width] -= monetary_shift
+            log_dk[tiny_width] -= monetary_shift
     return (
         np.asarray(log_df, dtype=np.float64),
         np.asarray(log_dk, dtype=np.float64),

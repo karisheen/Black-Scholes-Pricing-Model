@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from math import ulp
 
 import pytest
 
@@ -11,6 +12,7 @@ from quant_pricing import black76
 from quant_pricing.black_scholes import OptionType
 from quant_pricing.exceptions import NoArbitrageError
 from quant_pricing.implied_volatility import ImpliedVolatilityResult, implied_volatility
+from test_conditioned_risk import _reference as _conditioned_reference
 
 _PI = Decimal(
     "3.141592653589793238462643383279502884197169399375105820974944592307816406286"
@@ -206,6 +208,107 @@ def test_low_vega_price_tolerance_does_not_certify_volatility(
     independent = _reference(model, market, tight.volatility)
     repriced = independent.call if kind == "call" else independent.put
     assert abs(float(repriced) - target) < float(reference.vega) * 2e-9
+
+
+@pytest.mark.parametrize(
+    "model,market",
+    [
+        pytest.param(
+            "spot",
+            (70.0, 100.0, 1.0, 0.3566392728775891, 0.0),
+            id="opposing-carry",
+        ),
+        pytest.param("forward", (99.9964, 100.0, 1.0, 0.7), id="black76-pv"),
+    ],
+)
+def test_narrow_time_value_iv_reprices_independent_quote(model, market):
+    sigma = 7e-6
+    reference = _reference(model, market, sigma)
+    target = float(reference.call)
+    # This quote clears the solver's immutable bound-rounding allowance.
+    # Unlike an almost-zero tail quote, it can identify a nonzero volatility.
+    assert target > 32 * ulp(float(reference.asset))
+    result = _solve(
+        model,
+        "call",
+        target,
+        market,
+        max_volatility=2 * sigma,
+        relative_price_tolerance=1e-28,
+        volatility_tolerance=1e-19,
+    )
+    assert result.converged
+    assert result.volatility > 0.0
+    assert result.termination_reason in ("price_residual", "volatility_bracket")
+    assert result.bracket[0] <= result.volatility <= result.bracket[1]
+    if result.termination_reason == "price_residual":
+        assert abs(result.residual) <= 1e-28 * result.price_scale
+    else:
+        assert result.bracket[1] - result.bracket[0] <= 1e-19
+    independent = _reference(model, market, result.volatility)
+    budget = 2e-11 * target + 8 * ulp(target)
+    assert abs(float(independent.call) - target) <= budget
+    assert abs(result.model_price - float(independent.call)) <= budget
+    # The IV allowance follows the independent local price sensitivity, not
+    # a loose absolute volatility tolerance that would hide this narrow case.
+    assert abs(result.volatility - sigma) <= budget / float(reference.vega)
+
+
+@pytest.mark.parametrize(
+    "model,market",
+    [
+        pytest.param(
+            "spot",
+            (70.0, 100.0, 1.0, 0.3566392728775891, 0.0),
+            id="opposing-carry",
+        ),
+        pytest.param("forward", (99.9964, 100.0, 1.0, 0.7), id="black76-pv"),
+    ],
+)
+def test_opposing_carry_low_vega_quote_intentionally_exits_at_lower_bound(
+    model, market
+):
+    sigma = 1.550915701883158e-6
+    underlying, strike, time, carry = market[:4]
+    with localcontext() as context:
+        context.prec = 70
+        if model == "spot":
+            dividend = market[4]
+            reference = _conditioned_reference(
+                "call", (underlying, strike, time, carry, sigma, dividend)
+            )
+            discount = Decimal(1)
+            asset = (
+                Decimal.from_float(underlying)
+                * (-Decimal.from_float(dividend) * Decimal.from_float(time)).exp()
+            )
+        else:
+            # Black-76 is no-carry BSM times the supplied PV discount, without
+            # rounding that discount through a synthetic interest rate.
+            reference = _conditioned_reference(
+                "call", (underlying, strike, time, 0.0, sigma, 0.0)
+            )
+            discount = Decimal.from_float(carry)
+            asset = Decimal.from_float(underlying) * discount
+        target = float(reference["price"] * discount)
+        vega = float(reference["vega"] * discount)
+    assert 0 < target < 32 * ulp(float(asset))
+    assert 0 < vega < 1e-100
+    for tolerance in (1e-12, 1e-28):
+        result = _solve(
+            model, "call", target, market, relative_price_tolerance=tolerance
+        )
+        assert result.converged
+        assert result.termination_reason == "lower_bound"
+        assert result.volatility == 0.0
+        assert result.iterations == 0
+        assert result.bracket == (0.0, 0.0)
+        assert result.model_price == 0.0
+        # Residuals retain the tiny quote in PV units even though the solver
+        # intentionally makes no claim to recover its generating volatility.
+        assert result.residual == -target
+        assert result.normalized_residual == -target / result.price_scale
+        assert result.price_scale == pytest.approx(float(asset), rel=2e-15, abs=0.0)
 
 
 @pytest.mark.parametrize("model", ["spot", "forward"])
