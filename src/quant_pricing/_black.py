@@ -16,6 +16,12 @@ _SQRT_HALF_PI = np.sqrt(np.pi / 2.0)
 _SQRT_TWO = np.sqrt(2.0)
 _INV_SQRT_TWO_PI = 1.0 / np.sqrt(2.0 * np.pi)
 _FLOAT_TINY = np.finfo(np.float64).tiny
+_DEFAULT_NUMPY_ERRORS = {
+    "divide": "warn",
+    "over": "warn",
+    "under": "ignore",
+    "invalid": "warn",
+}
 
 
 def _finish(value: FloatArray, like: _Float) -> _Float:
@@ -61,6 +67,58 @@ def log_forward(
     Decimal is restricted to opposing carry and log-ratio cancellation;
     ordinary at-the-money and equal-carry arrays stay in binary arithmetic.
     """
+    if (
+        (
+            type(asset) is np.float64
+            and type(strike) is np.float64
+            and type(time) is np.float64
+            and type(rate) is np.float64
+            and type(dividend_yield) is np.float64
+        )
+        or all(
+            type(value) is np.float64
+            or (
+                type(value) is np.ndarray
+                and value.ndim == 0
+                and value.dtype == np.float64
+            )
+            for value in (asset, strike, time, rate, dividend_yield)
+        )
+    ) and np.geterr() == _DEFAULT_NUMPY_ERRORS:
+        scalar_asset = float(asset)
+        scalar_strike = float(strike)
+        scalar_time = float(time)
+        scalar_rate = float(rate)
+        scalar_yield = float(dividend_yield)
+        if (
+            1e-100 <= scalar_asset <= 1e100
+            and 1e-100 <= scalar_strike <= 1e100
+            and 0.0 <= scalar_time <= 1e100
+            and -1e100 <= scalar_rate <= 1e100
+            and -1e100 <= scalar_yield <= 1e100
+        ):
+            scalar_ratio = scalar_asset / scalar_strike
+            scalar_money = float(
+                np.log1p((scalar_asset - scalar_strike) / scalar_strike)
+                if 0.5 <= scalar_ratio <= 2.0
+                else np.log(scalar_ratio)
+            )
+            scalar_carry = (scalar_rate - scalar_yield) * scalar_time
+            scalar_result = scalar_money + scalar_carry
+            opposing_scalar = (scalar_money < 0.0 < scalar_carry) or (
+                scalar_carry < 0.0 < scalar_money
+            )
+            if not (
+                opposing_scalar
+                and abs(scalar_result)
+                <= 1e-4 * max(abs(scalar_money), abs(scalar_carry))
+            ):
+                return (
+                    np.asarray(scalar_result)
+                    if isinstance(asset, np.ndarray)
+                    else np.float64(scalar_result)
+                )
+            # Opposing carry cancellation still uses the Decimal repair below.
     a, k, expiry, r, q = np.broadcast_arrays(asset, strike, time, rate, dividend_yield)
     if report_underflow and np.geterr()["under"] != "ignore":
         # Standardized spot terms historically exposed both discount-product
@@ -286,6 +344,91 @@ def _time_value(
     return result
 
 
+def _scalar_time_value(
+    log_asset: float, log_strike: float, x: float, width: float
+) -> np.float64:
+    """Evaluate the same normalized arithmetic without scalar array masks.
+
+    The caller excludes extreme scales and explicit error reporting. Keep
+    recurrence and blend operations in the same order as the array kernel;
+    Python floats avoid allocating arrays for every recurrence step.
+    """
+    m = abs(x) / width
+    t = 0.5 * width
+    geometric_log = 0.5 * log_asset + 0.5 * log_strike
+    exponent = -0.5 * m * m - 0.5 * t * t
+    distance = m - t
+    tail = distance >= 5.0
+    series = not tail and t <= 0.2
+    factor = 0.0
+    prefactor = 1.0
+    if series:
+        h = -m
+        previous = float(_SQRT_HALF_PI * erfcx(-h / _SQRT_TWO))
+        derivative = 1.0 + h * previous
+        bracket = derivative
+        square_t = t * t
+        power = 1.0
+        factorial = 1.0
+        for order in range(2, 18):
+            previous, derivative = (
+                derivative,
+                h * derivative + (order - 1) * previous,
+            )
+            factorial *= order
+            if order % 2:
+                power *= square_t
+                increment = power * derivative / factorial
+                bracket += increment
+        factor = float(_INV_SQRT_TWO_PI) * bracket
+        prefactor = width
+    if not tail and t > 0.1:
+        if m >= t:
+            middle = float(
+                0.5 * (erfcx(distance / _SQRT_TWO) - erfcx((m + t) / _SQRT_TWO))
+            )
+            if series:
+                previous = factor * prefactor
+                weight = (t - 0.1) * 10.0
+                middle = previous + weight * (middle - previous)
+        else:
+            positive_distance = -distance
+            density = float(np.exp(-0.5 * positive_distance * positive_distance))
+            middle = float(
+                0.5 * (1.0 + special.erf(positive_distance / _SQRT_TWO))
+                - 0.5 * density * erfcx((m + t) / _SQRT_TWO)
+            )
+            if series:
+                previous = factor * prefactor * density
+                weight = (t - 0.1) * 10.0
+                middle = previous + weight * (middle - previous)
+            exponent = -0.5 * abs(x)
+        factor = middle
+        prefactor = 1.0
+    if distance >= 4.0:
+        left = distance
+        right = m + t
+        lower = upper = difference = 0.0
+        for order in range(48, 0, -1):
+            lower = 1.0 / (left + order * lower)
+            upper = 1.0 / (right + order * upper)
+            difference = lower * upper * (1.0 - order * difference)
+        conditioned = float(_INV_SQRT_TWO_PI) * difference
+        if not tail:
+            previous = factor * (prefactor / width)
+            weight = left - 4.0
+            conditioned = previous + weight * (conditioned - previous)
+        factor = conditioned
+        prefactor = width
+    normalized = np.exp(exponent) * factor * prefactor
+    geometric = np.exp(geometric_log)
+    if normalized >= _FLOAT_TINY:
+        return np.float64(geometric * normalized)
+    return np.float64(
+        np.exp(geometric_log + exponent + np.log(factor) + np.log(prefactor))
+    )
+
+
 def _regular_price(
     call: bool,
     log_asset: FloatArray,
@@ -386,8 +529,60 @@ def black_price(
 
     All numeric arguments are either float64 arrays (including 0d arrays) or
     float64 scalars. The result retains that distinction. Zero widths are
-    deterministic; positive widths use the same kernel for scalars and arrays.
+    deterministic; positive widths use the same arithmetic for scalars and arrays.
     """
+    if (
+        (
+            (
+                type(log_asset) is np.float64
+                and type(log_strike) is np.float64
+                and type(x) is np.float64
+                and type(width) is np.float64
+                and type(first) is np.float64
+                and type(second) is np.float64
+            )
+            or all(
+                type(value) is np.float64
+                or (
+                    type(value) is np.ndarray
+                    and value.ndim == 0
+                    and value.dtype == np.float64
+                )
+                for value in (log_asset, log_strike, x, width, first, second)
+            )
+        )
+        and np.geterr() == _DEFAULT_NUMPY_ERRORS
+        and str(special.geterr()["underflow"]) == "ignore"
+    ):
+        scalar_asset = float(log_asset)
+        scalar_strike = float(log_strike)
+        scalar_x = float(x)
+        scalar_width = float(width)
+        if (
+            -230.0 <= scalar_asset <= 230.0
+            and -230.0 <= scalar_strike <= 230.0
+            and 1e-100 <= scalar_width <= 10.0
+            and abs(scalar_x) / scalar_width <= 64.0
+            and not (first >= 5.0 and second <= -5.0)
+        ):
+            # Keep exp/expm1 on NumPy's binary64 kernels, including the sign
+            # of zero chosen by maximum/minimum in the array intrinsic.
+            if call:
+                scalar_intrinsic = np.exp(scalar_asset) * -np.expm1(
+                    -(scalar_x if scalar_x > 0.0 else 0.0)
+                )
+            else:
+                scalar_intrinsic = np.exp(scalar_strike) * -np.expm1(
+                    scalar_x if scalar_x < 0.0 else 0.0
+                )
+            scalar_price = scalar_intrinsic + _scalar_time_value(
+                scalar_asset, scalar_strike, scalar_x, scalar_width
+            )
+            return (
+                np.asarray(scalar_price)
+                if isinstance(log_asset, np.ndarray)
+                else np.float64(scalar_price)
+            )
     la = np.asarray(log_asset)
     lk = np.asarray(log_strike)
     money = np.asarray(x)

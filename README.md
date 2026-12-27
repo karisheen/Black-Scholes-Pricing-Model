@@ -99,12 +99,16 @@ The default relative price tolerance is `1e-12` of a bound-derived monetary
 scale; spot IV also accepts an absolute tolerance (default zero). Lower-bound
 proximity can return zero IV. A `volatility_bracket` exit is not a price-residual
 certificate. Low Vega and rounded quotes limit recoverable volatility even when
-repricing is accurate. Scalar solve-local reuse is restricted to its numerical
-and error-reporting domain; observable NumPy/SciPy errors retain the public path.
+repricing is accurate. Optimized scalar pricing, valuation, and solve-local reuse
+retain the conditioned formulas within conservative numerical and error-reporting
+domains; boundaries, sensitive carry cancellation, and observable NumPy/SciPy
+errors retain the full paths.
 
 Signed portfolio exposures and P&L combine resolved binary inputs before final
 rounding, preserving small residual positions and execution fees after large
-offsets. Gross exposures remain unnetted; currencies never offset.
+offsets. Portfolio aggregation uses exact integer/power-of-two products and sums
+for binary inputs, with exact rational handling retained for other supported
+values. Gross exposures remain unnetted; currencies never offset.
 
 See [Numerical policy](docs/numerics.md) for all Greek definitions, boundary and
 error-mode contracts, independent public-test error budgets, intentional
@@ -588,12 +592,19 @@ The test suite validates:
 
 ## Performance
 
-The public microbenchmarks cover a 10,000-call scalar/broadcast comparison,
-scalar IV and a synthetic quote report, and hedge-grid preparation. Recorded
-timings in [BENCHMARKS.md](BENCHMARKS.md) describe their stated environments and
-revisions, not a fresh measurement of every numerical correction or a latency
-guarantee. Validation overhead, warmup, workload shape, error modes, and
-dependency versions matter; traced allocations are not process RSS.
+The public microbenchmarks cover scalar/broadcast pricing, scalar IV, synthetic
+quote reports, signed portfolio scenarios, and hedge-grid preparation.
+[BENCHMARKS.md](BENCHMARKS.md#corrected-reference-scenario-comparison) compares
+the merged corrected reference with the optimized checkout using the same public
+scenario driver: 48-position warm p50 was 170.559 → 22.698 ms, with exact
+input/output proof equality for the measured fixtures. Separate array and
+prepared-policy controls did not show a comparable gain.
+
+These are workload-specific measurements on an Intel i5-7360U, not a universal
+speedup or latency guarantee. Older pre-correction results are labeled historical
+and are not like-for-like numerical baselines. Warmup, error modes, dependencies,
+and hardware matter; small-sample p99 is not a reliable tail estimate, and traced
+allocations are not process RSS.
 
 See [benchmark provenance and reproduction](docs/numerics.md#benchmark-provenance)
 before comparing performance or interpreting historical speedups.
