@@ -6,8 +6,12 @@ import math
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
+import numpy as np
+
 from quant_pricing.black_scholes import (
     OptionType,
+    _scalar_lognormal_domain,
+    _ScalarLognormal,
     greeks,
     price,
     price_bounds,
@@ -214,28 +218,46 @@ def implied_volatility(
             f"{kind.value} price at its upper bound requires infinite volatility"
         )
 
-    low = 0.0
-    high = min(max(guess, 0.2), maximum)
-    high_price = _scalar_price(
-        kind,
-        spot_value,
-        strike_value,
-        time_value,
-        rate_value,
-        high,
-        yield_value,
-    )
-    while high_price < target and high < maximum:
-        high = min(2.0 * high, maximum)
-        high_price = _scalar_price(
+    kernel = None
+    if (
+        _scalar_lognormal_domain(spot_value, strike_value, time_value)
+        and abs(rate_value) <= 1e100
+        and abs(yield_value) <= 1e100
+        and abs(rate_value * time_value) <= 100.0
+        and abs(yield_value * time_value) <= 100.0
+    ):
+        log_spot = np.log(np.float64(spot_value))
+        log_strike = np.log(np.float64(strike_value))
+        rate_time = np.float64(rate_value) * np.float64(time_value)
+        yield_time = np.float64(yield_value) * np.float64(time_value)
+        kernel = _ScalarLognormal(
+            kind,
+            log_spot - yield_time,
+            log_strike - rate_time,
+            log_spot - log_strike + rate_time - yield_time,
+            np.sqrt(np.float64(time_value)),
+            clamp=True,
+        )
+
+    def solve_price(sigma: float) -> float:
+        if kernel is not None and 1e-100 <= sigma <= 1e100:
+            return kernel.price(sigma)
+        return _scalar_price(
             kind,
             spot_value,
             strike_value,
             time_value,
             rate_value,
-            high,
+            sigma,
             yield_value,
         )
+
+    low = 0.0
+    high = min(max(guess, 0.2), maximum)
+    high_price = solve_price(high)
+    while high_price < target and high < maximum:
+        high = min(2.0 * high, maximum)
+        high_price = solve_price(high)
 
     if high_price < target - effective_price_tolerance:
         raise ImpliedVolatilityError(
@@ -246,15 +268,7 @@ def implied_volatility(
     volatility = min(max(guess, low), high)
     if volatility in (low, high):
         volatility = 0.5 * (low + high)
-    model_price = _scalar_price(
-        kind,
-        spot_value,
-        strike_value,
-        time_value,
-        rate_value,
-        volatility,
-        yield_value,
-    )
+    model_price = solve_price(volatility)
 
     for iteration in range(1, max_iterations + 1):
         residual = model_price - target
@@ -276,15 +290,7 @@ def implied_volatility(
 
         if high - low <= volatility_tol:
             midpoint = 0.5 * (low + high)
-            midpoint_price = _scalar_price(
-                kind,
-                spot_value,
-                strike_value,
-                time_value,
-                rate_value,
-                midpoint,
-                yield_value,
-            )
+            midpoint_price = solve_price(midpoint)
             return _result(
                 volatility=midpoint,
                 iterations=iteration,
@@ -295,20 +301,24 @@ def implied_volatility(
                 termination_reason="volatility_bracket",
             )
 
-        risk = greeks(
-            kind,
-            spot_value,
-            strike_value,
-            time_value,
-            rate_value,
-            volatility,
-            yield_value,
-        )
-        if not isinstance(risk.vega, float):
-            raise TypeError("scalar implied-volatility inputs produced array vega")
+        if kernel is not None and 1e-100 <= volatility <= 1e100:
+            vega = kernel.vega()
+        else:
+            risk = greeks(
+                kind,
+                spot_value,
+                strike_value,
+                time_value,
+                rate_value,
+                volatility,
+                yield_value,
+            )
+            if not isinstance(risk.vega, float):
+                raise TypeError("scalar implied-volatility inputs produced array vega")
+            vega = risk.vega
 
         width = high - low
-        candidate = volatility - residual / risk.vega if risk.vega > 1e-14 else math.nan
+        candidate = volatility - residual / vega if vega > 1e-14 else math.nan
         safe_low = low + 0.1 * width
         safe_high = high - 0.1 * width
         volatility = (
@@ -316,15 +326,7 @@ def implied_volatility(
             if math.isfinite(candidate) and safe_low < candidate < safe_high
             else 0.5 * (low + high)
         )
-        model_price = _scalar_price(
-            kind,
-            spot_value,
-            strike_value,
-            time_value,
-            rate_value,
-            volatility,
-            yield_value,
-        )
+        model_price = solve_price(volatility)
 
     final_residual = model_price - target
     if final_residual < 0.0:

@@ -13,6 +13,7 @@ from typing import TypeAlias
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy import special
 from scipy.special import log_ndtr, ndtr
 
 from quant_pricing.exceptions import InputValidationError
@@ -234,6 +235,84 @@ def _lognormal_price(
         log_second = log_asset + log_ndtr(-first)
     stochastic = _positive_difference(log_first, log_second)
     return np.where(regular, stochastic, deterministic)
+
+
+def _scalar_lognormal_domain(asset: float, strike: float, time: float) -> bool:
+    # Outside this domain, retain the public kernels' full warning/error
+    # behavior, including NumPy and SciPy operations in Greeks other than vega.
+    return (
+        1e-100 <= asset <= 1e100
+        and 1e-100 <= strike <= 1e100
+        and 1e-100 <= time <= 1e100
+        and np.geterr()
+        == {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+        # scipy-stubs types this action as "ignored"; runtime returns "ignore".
+        and str(special.geterr()["underflow"]) == "ignore"
+    )
+
+
+class _ScalarLognormal:
+    """Solve-local scalar specialization of the shared lognormal kernel.
+
+    Callers retain public validation and use this only in the conservative
+    finite domain, with 1e-100 <= sigma <= 1e100, default NumPy error modes,
+    and ignored SciPy underflow. The operation order follows _lognormal_price
+    and greeks, not algebraically
+    equivalent discounted-log moneyness or scalar exponentiation.
+    """
+
+    __slots__ = (
+        "clamp",
+        "discounted_asset",
+        "first",
+        "kind",
+        "log_asset",
+        "log_moneyness",
+        "log_strike",
+        "root_time",
+    )
+
+    def __init__(
+        self,
+        kind: OptionType,
+        log_asset: np.float64,
+        log_strike: np.float64,
+        log_moneyness: np.float64,
+        root_time: np.float64,
+        *,
+        clamp: bool,
+    ) -> None:
+        self.kind = kind
+        self.log_asset = log_asset
+        self.log_strike = log_strike
+        self.log_moneyness = log_moneyness
+        self.root_time = root_time
+        self.clamp = clamp
+        self.first = np.float64(0.0)
+        self.discounted_asset: np.float64 | None = None
+
+    def price(self, volatility: float) -> float:
+        total = np.float64(volatility) * self.root_time
+        scaled = self.log_moneyness / total
+        self.first = scaled + 0.5 * total
+        second = scaled - 0.5 * total
+        if self.kind is OptionType.CALL:
+            log_first = self.log_asset + log_ndtr(self.first)
+            log_second = self.log_strike + log_ndtr(second)
+        else:
+            log_first = self.log_strike + log_ndtr(-second)
+            log_second = self.log_asset + log_ndtr(-self.first)
+        ratio = np.minimum(log_second - log_first, 0.0)
+        value = np.exp(log_first) * -np.expm1(ratio)
+        return float(np.maximum(value, 0.0) if self.clamp else value)
+
+    def vega(self) -> float:
+        # Called only after residual and bracket exits, using the last price's
+        # d1. np.square matches the public kernel's ndarray ** 2 operation.
+        if self.discounted_asset is None:
+            self.discounted_asset = np.exp(self.log_asset)
+        density = np.exp(-0.5 * np.square(self.first)) / _SQRT_TWO_PI
+        return float(self.discounted_asset * density * self.root_time)
 
 
 def d1_d2(

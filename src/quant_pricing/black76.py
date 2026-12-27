@@ -20,6 +20,8 @@ from quant_pricing.black_scholes import (
     _as_float_array,
     _lognormal_price,
     _positive_difference,
+    _scalar_lognormal_domain,
+    _ScalarLognormal,
     _to_public,
 )
 from quant_pricing.exceptions import (
@@ -178,18 +180,37 @@ def implied_volatility(
         raise ImpliedVolatilityError(
             "price at upper bound requires infinite volatility"
         )
+    kernel = None
+    if _scalar_lognormal_domain(f, k, t) and 1e-100 <= d <= 1e100:
+        log_f = np.log(np.float64(f))
+        log_k = np.log(np.float64(k))
+        log_d = np.log(np.float64(d))
+        kernel = _ScalarLognormal(
+            kind,
+            log_d + log_f,
+            log_d + log_k,
+            log_f - log_k,
+            np.sqrt(np.float64(t)),
+            clamp=False,
+        )
+
+    def solve_price(sigma: float) -> float:
+        if kernel is not None and 1e-100 <= sigma <= 1e100:
+            return kernel.price(sigma)
+        return float(price(kind, f, k, t, d, sigma))
+
     low, high = 0.0, min(0.2, maximum)
-    high_price = float(price(kind, f, k, t, d, high))
+    high_price = solve_price(high)
     while high_price < target and high < maximum:
         high = min(2.0 * high, maximum)
-        high_price = float(price(kind, f, k, t, d, high))
+        high_price = solve_price(high)
     if high_price < target - tolerance:
         raise ImpliedVolatilityError("could not bracket IV below max_volatility")
     if abs(high_price - target) <= tolerance:
         return result(high, high_price, 1, low, high)
     for iteration in range(1, max_iterations + 1):
         midpoint = 0.5 * (low + high)
-        value = float(price(kind, f, k, t, d, midpoint))
+        value = solve_price(midpoint)
         if abs(value - target) <= tolerance or high - low <= vol_tol:
             return result(midpoint, value, iteration, low, high)
         if value < target:
