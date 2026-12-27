@@ -38,8 +38,9 @@ does not enforce a fragile wall-clock threshold.
 ## Corrected-reference scenario comparison
 
 This comparison uses the merged, numerically corrected reference
-`20acaace90e75614e5c7218f1a95969cf437b49a` (A) and the current optimized checkout
-(B). It measures signed portfolio scenarios, not a universal pricing speedup.
+`20acaace90e75614e5c7218f1a95969cf437b49a` (A) and optimized revision
+`529d68594811dc3ecc06f6802763744d21f9f6ea` (B). It measures signed portfolio
+scenarios, not a universal pricing speedup.
 The public driver is [`benchmarks/scenarios.py`](benchmarks/scenarios.py);
 its inputs are synthetic and in memory.
 
@@ -73,8 +74,8 @@ latency estimate. Hardware and dependency changes can materially alter results.
 
 ### Reproduce with one public driver
 
-Install each checkout from its locked environment. Put the corrected reference
-at `../corrected-reference`, then run this from the optimized checkout. Both
+Install each revision named above from its locked environment. Put the corrected
+reference at `../corrected-reference`, then run this from revision B's checkout. Both
 sides execute the same absolute driver path, while `PYTHONPATH=src` selects the
 library in the working checkout. Keep tracing off and GC enabled.
 
@@ -133,11 +134,15 @@ gain was **+0.4% wall** and **+0.8% CPU**, with individual pairs moving in both
 directions. Together these controls do not support a reliable prepared-policy
 acceleration claim.
 
-An original pre-correction comparison was faster in absolute terms: **3.419 ms**
-for the ten IV solves, **4.480 ms** for the four-quote report, and **31.343 ms**
-for the 48-position scenario workload. Those revisions produced different
-numerical results. They are historical context, not like-for-like baselines
-for the corrected-reference comparison.
+In a separate correction-cost comparison, the pre-correction A arm was revision
+`1f3d3e4`, not the corrected reference A above. Two ABBA blocks provided four
+processes per side, with three warm repeats per process. Its warm p50 values
+were **3.419 ms** for ten IV solves, **4.480 ms** for the four-quote report,
+**31.343 ms** for 65 × 1,024 market preparation, and **89.344 ms** for the signed
+48-position, three-scenario workload. Market preparation and portfolio scenarios
+are distinct workloads. The pre-correction revision produced numerically
+different outputs; these timings are historical context, not directly comparable
+speed evidence for the corrected-reference comparison.
 
 ## Historical scalar inversion
 
