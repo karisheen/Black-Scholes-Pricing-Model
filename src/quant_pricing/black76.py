@@ -13,15 +13,15 @@ import math
 import numpy as np
 from numpy.typing import ArrayLike
 
+from quant_pricing._black import black_price, intrinsic, log_forward
 from quant_pricing.black_scholes import (
     FloatArray,
     NumericResult,
     OptionType,
     _as_float_array,
-    _lognormal_price,
-    _positive_difference,
     _scalar_lognormal_domain,
     _ScalarLognormal,
+    _standardized_log_terms,
     _to_public,
 )
 from quant_pricing.exceptions import (
@@ -63,7 +63,14 @@ def _inputs(
         raise InputValidationError("discounted forward or strike exceeds float range")
     with np.errstate(over="ignore", under="ignore"):
         total_vol = sigma * np.sqrt(t)
-    return log_df, log_dk, log_f - log_k, total_vol
+    zeros = np.zeros_like(t)
+    x = log_forward(f, k, t, zeros, zeros)
+    return (
+        np.asarray(log_df, dtype=np.float64),
+        np.asarray(log_dk, dtype=np.float64),
+        x,
+        np.asarray(total_vol, dtype=np.float64),
+    )
 
 
 def price_bounds(
@@ -75,9 +82,10 @@ def price_bounds(
 ) -> tuple[NumericResult, NumericResult]:
     """Return discounted intrinsic and the infinite-volatility price bound."""
     kind = OptionType.parse(option_type)
-    log_f, log_k, _, _ = _inputs(forward, strike, time_to_expiry, discount_factor, 0.0)
-    first, second = (log_f, log_k) if kind is OptionType.CALL else (log_k, log_f)
-    return _to_public(_positive_difference(first, second)), _to_public(np.exp(first))
+    log_f, log_k, x, _ = _inputs(forward, strike, time_to_expiry, discount_factor, 0.0)
+    lower = intrinsic(kind is OptionType.CALL, log_f, log_k, x)
+    upper = np.exp(log_f if kind is OptionType.CALL else log_k)
+    return _to_public(lower), _to_public(upper)
 
 
 def price(
@@ -94,10 +102,12 @@ def price(
     is valid (negative rates); neither FX conversion nor inverse payoffs apply.
     """
     kind = OptionType.parse(option_type)
+    log_f, log_k, x, width = _inputs(
+        forward, strike, time_to_expiry, discount_factor, volatility
+    )
+    first, second = _standardized_log_terms(x, width)
     return _to_public(
-        _lognormal_price(
-            kind, *_inputs(forward, strike, time_to_expiry, discount_factor, volatility)
-        )
+        black_price(kind is OptionType.CALL, log_f, log_k, x, width, first, second)
     )
 
 
@@ -189,7 +199,13 @@ def implied_volatility(
             kind,
             log_d + log_f,
             log_d + log_k,
-            log_f - log_k,
+            log_forward(
+                np.float64(f),
+                np.float64(k),
+                np.float64(t),
+                np.float64(0.0),
+                np.float64(0.0),
+            ),
             np.sqrt(np.float64(t)),
             clamp=False,
         )

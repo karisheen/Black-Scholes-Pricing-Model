@@ -14,12 +14,16 @@ from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime
+from fractions import Fraction
 from itertools import pairwise
-from math import exp, isfinite, log, pi, sqrt
-from numbers import Real
+from math import exp, frexp, fsum, isfinite, ldexp, log, pi, sqrt
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Protocol
 
+import numpy as np
+
+from quant_pricing._black import log_forward
 from quant_pricing.black_scholes import OptionType, value_and_greeks
 from quant_pricing.conventions import utc_timestamp, year_fraction
 from quant_pricing.exceptions import InputValidationError
@@ -71,6 +75,34 @@ class RiskGreeks:
         return self.volga
 
 
+def _scaled_density(log_density: float) -> tuple[float, int]:
+    if log_density < -700.0:
+        log_two = log(2.0)
+        exponent = int(log_density / log_two)
+        return exp(log_density - exponent * log_two), exponent
+    return frexp(exp(log_density))
+
+
+def _density_product(
+    density: tuple[float, int],
+    *numerators: float,
+    denominators: tuple[float, ...] = (),
+) -> float:
+    """Scale before rounding, retaining tiny densities and polynomial factors."""
+    mantissa, exponent = density
+    if mantissa == 0.0 or any(value == 0.0 for value in numerators):
+        return 0.0
+    for value in numerators:
+        fraction, power = frexp(value)
+        mantissa *= fraction
+        exponent += power
+    for value in denominators:
+        fraction, power = frexp(value)
+        mantissa /= fraction
+        exponent -= power
+    return ldexp(mantissa, exponent)
+
+
 def advanced_greeks(
     option_type: OptionType | str,
     spot: float,
@@ -100,14 +132,75 @@ def advanced_greeks(
     )
     base = valuation.greeks
     try:
+        spot = float(spot)
+        strike = float(strike)
+        time_to_expiry = float(time_to_expiry)
+        rate = float(rate)
+        volatility = float(volatility)
+        dividend_yield = float(dividend_yield)
         root_time = sqrt(time_to_expiry)
         width = volatility * root_time
-        drift = rate - dividend_yield + 0.5 * volatility**2
-        d1 = (log(spot) - log(strike) + drift * time_to_expiry) / width
-        d2 = d1 - width
-        density = exp(-dividend_yield * time_to_expiry - 0.5 * d1**2)
-        density /= sqrt(2.0 * pi)
-        d1_time = drift / width - d1 / (2.0 * time_to_expiry)
+        if width == 0.0 or not isfinite(volatility * volatility):
+            raise InputValidationError("risk inputs exceed numerical range")
+        x = float(
+            log_forward(
+                np.float64(spot),
+                np.float64(strike),
+                np.float64(time_to_expiry),
+                np.float64(rate),
+                np.float64(dividend_yield),
+            )
+        )
+        d1 = x / width + 0.5 * width
+        d2 = x / width - 0.5 * width
+        log_density = (
+            -dividend_yield * time_to_expiry - 0.5 * d1 * d1 - 0.5 * log(2.0 * pi)
+        )
+        if log_density < -16384.0:
+            # Even the largest product of the finite input powers below cannot
+            # lift this discounted density into the subnormal range.
+            vanna = volga = speed = color = 0.0
+            charm = dividend_yield * float(base.delta)
+        else:
+            density = _scaled_density(log_density)
+            # This is T*d1_time, without subtracting the volatility drift twice.
+            time_factor = fsum(
+                (
+                    (rate - dividend_yield) * time_to_expiry / width,
+                    -0.5 * d2,
+                )
+            )
+            vanna = _density_product(density, -d2, denominators=(volatility,))
+            volga = _density_product(
+                density,
+                spot,
+                root_time,
+                d1,
+                d2,
+                denominators=(volatility,),
+            )
+            charm = fsum(
+                (
+                    dividend_yield * float(base.delta),
+                    _density_product(
+                        density,
+                        -time_factor,
+                        denominators=(time_to_expiry,),
+                    ),
+                )
+            )
+            # Combining the numerator avoids overflowing d1/width, and keeps
+            # cancellation at the speed zero on the scale of its summands.
+            speed = _density_product(
+                density,
+                -fsum((width, d1)),
+                denominators=(spot, spot, width, width),
+            )
+            color = _density_product(
+                density,
+                fsum((dividend_yield * time_to_expiry, 0.5, d1 * time_factor)),
+                denominators=(spot, width, time_to_expiry),
+            )
         result = RiskGreeks(
             price=float(valuation.price),
             delta=float(base.delta),
@@ -115,12 +208,11 @@ def advanced_greeks(
             vega=float(base.vega),
             theta=float(base.theta),
             rho=float(base.rho),
-            vanna=-density * d2 / volatility,
-            volga=float(base.vega) * d1 * d2 / volatility,
-            charm=dividend_yield * float(base.delta) - density * d1_time,
-            speed=-float(base.gamma) / spot * (1.0 + d1 / width),
-            color=float(base.gamma)
-            * (dividend_yield + 0.5 / time_to_expiry + d1 * d1_time),
+            vanna=vanna,
+            volga=volga,
+            charm=charm,
+            speed=speed,
+            color=color,
         )
     except (OverflowError, ZeroDivisionError) as error:
         raise InputValidationError("risk inputs exceed numerical range") from error
@@ -234,13 +326,63 @@ class RiskReport:
     vol_buckets: tuple[float, ...]
 
 
+def _exact(value: float | Integral | Fraction) -> Fraction:
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    return Fraction.from_float(float(value))
+
+
+def _rounded(value: Fraction) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return float("inf") if value > 0 else -float("inf")
+
+
+def _exposure_terms(
+    position: Position, spot: float, greek: RiskGreeks
+) -> tuple[Fraction, ...]:
+    # Keep the resolved row's factors exact until the requested reporting level.
+    # Summing already-rounded row exposures can invent risk even in a flat book.
+    quantity = _exact(position.contracts)
+    units = quantity * _exact(position.contract.multiplier)
+    s = _exact(spot)
+    s2 = s * s
+    return (
+        units * _exact(greek.price),
+        units * s * _exact(greek.delta),
+        units * s2 * _exact(greek.gamma),
+        units * _exact(greek.vega),
+        units * _exact(greek.theta),
+        units * _exact(greek.rho),
+        units * s * _exact(greek.vanna),
+        units * _exact(greek.volga),
+        units * s * _exact(greek.charm),
+        units * s2 * s * _exact(greek.speed),
+        units * s2 * _exact(greek.color),
+        abs(units) * s,
+        abs(quantity),
+    )
+
+
+def _rounded_exposure(values: tuple[Fraction, ...]) -> Exposure:
+    return Exposure(
+        **{
+            field.name: _rounded(value)
+            for field, value in zip(fields(Exposure), values, strict=True)
+        }
+    )
+
+
 def _position_risk(
     position: Position,
     as_of: datetime,
     inputs: Mapping[Underlying, RiskInputs],
     scenario: RiskScenario,
     buckets: tuple[float, ...],
-) -> PositionRisk:
+) -> tuple[PositionRisk, tuple[Fraction, ...]]:
     contract = position.contract
     currency = contract.underlying.currency
     if contract.exercise_style != "european" or (
@@ -259,7 +401,15 @@ def _position_risk(
     rate = market.rate + scenario.rate_shift
     _positive(spot, "scenario spot")
     _finite(rate, "scenario rate")
-    k = log(contract.strike) - log(spot) - (rate - market.dividend_yield) * maturity
+    k = -float(
+        log_forward(
+            np.float64(spot),
+            np.float64(contract.strike),
+            np.float64(maturity),
+            np.float64(rate),
+            np.float64(market.dividend_yield),
+        )
+    )
     source = market.volatility
     volatility = (
         float(source)
@@ -281,32 +431,21 @@ def _position_risk(
         volatility,
         market.dividend_yield,
     )
-    units = position.underlying_units
-    exposure = Exposure(
-        value=units * greek.price,
-        delta=units * spot * greek.delta,
-        gamma=units * spot**2 * greek.gamma,
-        vega=units * greek.vega,
-        theta=units * greek.theta,
-        rho=units * greek.rho,
-        vanna=units * spot * greek.vanna,
-        volga=units * greek.volga,
-        charm=units * spot * greek.charm,
-        speed=units * spot**3 * greek.speed,
-        color=units * spot**2 * greek.color,
-        gross_notional=abs(units) * spot,
-        gross_contracts=abs(position.contracts),
-    )
+    terms = _exposure_terms(position, spot, greek)
+    exposure = _rounded_exposure(terms)
     for field in fields(exposure):
         _finite(getattr(exposure, field.name), field.name)
-    return PositionRisk(
-        position,
-        spot,
-        maturity,
-        volatility,
-        greek,
-        exposure,
-        bisect_right(buckets, volatility),
+    return (
+        PositionRisk(
+            position,
+            spot,
+            maturity,
+            volatility,
+            greek,
+            exposure,
+            bisect_right(buckets, volatility),
+        ),
+        terms,
     )
 
 
@@ -320,6 +459,16 @@ def value_portfolio(
     """Price signed contracts, multiplying every per-unit Greek by the multiplier."""
     return scenario_portfolio(
         portfolio, as_of, inputs, RiskScenario(), vol_buckets=vol_buckets
+    )
+
+
+def _sum_signed(values: list[float]) -> float:
+    return _rounded(sum((_exact(value) for value in values), Fraction()))
+
+
+def _sum_exposures(exposures: list[tuple[Fraction, ...]]) -> Exposure:
+    return _rounded_exposure(
+        tuple(sum(column, Fraction()) for column in zip(*exposures, strict=True))
     )
 
 
@@ -338,37 +487,42 @@ def scenario_portfolio(
         _positive(edge, "vol bucket edge")
     if any(left >= right for left, right in pairwise(buckets)):
         raise InputValidationError("vol bucket edges must be strictly increasing")
-    rows = tuple(
-        _position_risk(position, as_of, inputs, scenario, buckets)
-        for position in portfolio.positions
-    )
-    totals: dict[str, Exposure] = {}
-    underlyings: dict[Underlying, Exposure] = {}
-    expiries: dict[tuple[str, datetime], Exposure] = {}
-    strikes: dict[tuple[str, Underlying, float], Exposure] = {}
-    volatility: dict[tuple[str, int], Exposure] = {}
-    for row in rows:
+    rows: list[PositionRisk] = []
+    totals: dict[str, list[tuple[Fraction, ...]]] = {}
+    underlyings: dict[Underlying, list[tuple[Fraction, ...]]] = {}
+    expiries: dict[tuple[str, datetime], list[tuple[Fraction, ...]]] = {}
+    strikes: dict[tuple[str, Underlying, float], list[tuple[Fraction, ...]]] = {}
+    volatility: dict[tuple[str, int], list[tuple[Fraction, ...]]] = {}
+    for position in portfolio.positions:
+        row, terms = _position_risk(position, as_of, inputs, scenario, buckets)
+        rows.append(row)
         contract = row.position.contract
         currency = contract.quote_currency
         expiry_key = (currency, contract.expiry)
         strike_key = (currency, contract.underlying, contract.strike)
         vol_key = (currency, row.vol_bucket)
-        totals[currency] = totals.get(currency, Exposure()) + row.exposure
-        underlyings[contract.underlying] = (
-            underlyings.get(contract.underlying, Exposure()) + row.exposure
-        )
-        expiries[expiry_key] = expiries.get(expiry_key, Exposure()) + row.exposure
-        strikes[strike_key] = strikes.get(strike_key, Exposure()) + row.exposure
-        volatility[vol_key] = volatility.get(vol_key, Exposure()) + row.exposure
+        totals.setdefault(currency, []).append(terms)
+        underlyings.setdefault(contract.underlying, []).append(terms)
+        expiries.setdefault(expiry_key, []).append(terms)
+        strikes.setdefault(strike_key, []).append(terms)
+        volatility.setdefault(vol_key, []).append(terms)
     return RiskReport(
         as_of,
         scenario,
-        rows,
-        MappingProxyType(totals),
-        MappingProxyType(underlyings),
-        MappingProxyType(expiries),
-        MappingProxyType(strikes),
-        MappingProxyType(volatility),
+        tuple(rows),
+        MappingProxyType({key: _sum_exposures(group) for key, group in totals.items()}),
+        MappingProxyType(
+            {key: _sum_exposures(group) for key, group in underlyings.items()}
+        ),
+        MappingProxyType(
+            {key: _sum_exposures(group) for key, group in expiries.items()}
+        ),
+        MappingProxyType(
+            {key: _sum_exposures(group) for key, group in strikes.items()}
+        ),
+        MappingProxyType(
+            {key: _sum_exposures(group) for key, group in volatility.items()}
+        ),
         buckets,
     )
 
@@ -396,14 +550,28 @@ class Trade:
 
     @property
     def cash(self) -> float:
-        return (
-            -(
-                self.contracts
-                * self.contract.multiplier
-                * self.contract.premium_per_unit(self.price)
-            )
-            - self.fees
+        return _rounded(_trade_cash(self))
+
+
+def _trade_cash(trade: Trade) -> Fraction:
+    cost = _exact(trade.contracts) * _exact(trade.price)
+    if trade.contract.premium_basis == "per_unit":
+        cost *= _exact(trade.contract.multiplier)
+    return -cost - _exact(trade.fees)
+
+
+def _marked_values(report: RiskReport) -> dict[str, Fraction]:
+    values: dict[str, Fraction] = {}
+    for row in report.positions:
+        contract = row.position.contract
+        currency = contract.quote_currency
+        value = (
+            _exact(row.position.contracts)
+            * _exact(contract.multiplier)
+            * _exact(row.greeks.price)
         )
+        values[currency] = values.get(currency, Fraction()) + value
+    return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,50 +623,61 @@ def attribute_pnl(
     cash = dict(carry_cash or {})
     for amount in cash.values():
         _finite(amount, "carry cash")
-    components: dict[str, list[float]] = {}
+    components: dict[str, list[Fraction]] = {}
+    dt = _exact(elapsed)
     for before, after in zip(opening.positions, closing.positions, strict=True):
-        currency = before.position.contract.quote_currency
-        parts = components.setdefault(currency, [0.0] * 5)
-        units = before.position.underlying_units
-        ds = after.spot - before.spot
-        dv = after.volatility - before.volatility
-        diffusion = -0.5 * before.volatility**2 * before.exposure.gamma
-        parts[0] += units * before.greeks.delta * ds
-        parts[1] += 0.5 * units * before.greeks.gamma * ds**2
-        parts[2] += units * before.greeks.vega * dv
-        parts[3] += diffusion * elapsed
-        parts[4] += (before.exposure.theta - diffusion) * elapsed
-    trade_cash: dict[str, float] = {}
+        contract = before.position.contract
+        currency = contract.quote_currency
+        parts = components.setdefault(currency, [Fraction()] * 5)
+        units = _exact(before.position.contracts) * _exact(contract.multiplier)
+        ds = _exact(after.spot) - _exact(before.spot)
+        dv = _exact(after.volatility) - _exact(before.volatility)
+        diffusion = (
+            -units
+            * _exact(before.greeks.gamma)
+            * _exact(before.spot) ** 2
+            * _exact(before.volatility) ** 2
+            / 2
+        )
+        parts[0] += units * _exact(before.greeks.delta) * ds
+        parts[1] += units * _exact(before.greeks.gamma) * ds * ds / 2
+        parts[2] += units * _exact(before.greeks.vega) * dv
+        parts[3] += diffusion * dt
+        parts[4] += (units * _exact(before.greeks.theta) - diffusion) * dt
+    trade_cash: dict[str, Fraction] = {}
     for trade in trades:
         currency = trade.contract.quote_currency
-        trade_cash[currency] = trade_cash.get(currency, 0.0) + trade.cash
+        trade_cash[currency] = trade_cash.get(currency, Fraction()) + _trade_cash(trade)
+    initial_values = _marked_values(opening)
+    held_values = _marked_values(closing)
+    traded_values = _marked_values(trade_report)
     result: dict[str, PnlAttribution] = {}
     currencies = sorted(set(opening.totals) | set(trade_report.totals) | set(cash))
     for currency in currencies:
-        initial = opening.totals.get(currency, Exposure()).value
-        held_final = closing.totals.get(currency, Exposure()).value
-        traded_value = trade_report.totals.get(currency, Exposure()).value
-        execution_cash = trade_cash.get(currency, 0.0)
-        extra_cash = cash.get(currency, 0.0)
-        delta, gamma, vega, theta, carry = components.get(currency, [0.0] * 5)
+        initial = initial_values.get(currency, Fraction())
+        held_final = held_values.get(currency, Fraction())
+        traded_value = traded_values.get(currency, Fraction())
+        execution_cash = trade_cash.get(currency, Fraction())
+        extra_cash = _exact(cash.get(currency, 0.0))
+        delta, gamma, vega, theta, carry = components.get(currency, [Fraction()] * 5)
         carry += extra_cash
         trade_pnl = traded_value + execution_cash
         final = held_final + traded_value
         total = final - initial + execution_cash + extra_cash
         explained = delta + gamma + vega + theta + carry + trade_pnl
         result[currency] = PnlAttribution(
-            initial,
-            final,
-            execution_cash,
-            extra_cash,
-            total,
-            delta,
-            gamma,
-            vega,
-            theta,
-            carry,
-            trade_pnl,
-            total - explained,
+            _rounded(initial),
+            _rounded(final),
+            _rounded(execution_cash),
+            _rounded(extra_cash),
+            _rounded(total),
+            _rounded(delta),
+            _rounded(gamma),
+            _rounded(vega),
+            _rounded(theta),
+            _rounded(carry),
+            _rounded(trade_pnl),
+            _rounded(total - explained),
         )
     return MappingProxyType(result)
 
@@ -555,14 +734,13 @@ def check_limits(
 ) -> tuple[LimitBreach, ...]:
     """Return every violation in deterministic order; equality is within limit."""
     breaches: list[LimitBreach] = []
-    contracts: dict[OptionContract, float] = {}
+    contracts: dict[OptionContract, list[float]] = {}
     for row in report.positions:
         position = row.position
-        contracts[position.contract] = (
-            contracts.get(position.contract, 0.0) + position.contracts
-        )
+        contracts.setdefault(position.contract, []).append(position.contracts)
     if limits.max_position is not None:
-        for contract, quantity in contracts.items():
+        for contract, quantities in contracts.items():
+            quantity = _sum_signed(quantities)
             if abs(quantity) > limits.max_position:
                 breaches.append(
                     LimitBreach(

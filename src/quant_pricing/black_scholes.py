@@ -14,13 +14,14 @@ from typing import TypeAlias
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy import special
-from scipy.special import log_ndtr, ndtr
+from scipy.special import ndtr
 
+from quant_pricing._black import black_price, intrinsic, log_forward
 from quant_pricing.exceptions import InputValidationError
 
 FloatArray: TypeAlias = NDArray[np.float64]
 NumericResult: TypeAlias = float | FloatArray
-_SQRT_TWO_PI = np.sqrt(2.0 * np.pi)
+_LOG_SQRT_TWO_PI = 0.5 * np.log(2.0 * np.pi)
 _LOG_FLOAT_MAX = np.log(np.finfo(np.float64).max)
 
 
@@ -155,15 +156,6 @@ def _to_public(array: FloatArray) -> NumericResult:
     return float(array) if array.ndim == 0 else array
 
 
-def _positive_difference(log_first: FloatArray, log_second: FloatArray) -> FloatArray:
-    """Return ``max(exp(log_first) - exp(log_second), 0)`` stably."""
-
-    with np.errstate(invalid="ignore", over="ignore", under="ignore"):
-        log_ratio = np.minimum(log_second - log_first, 0.0)
-        difference = np.exp(log_first) * -np.expm1(log_ratio)
-    return np.where(np.isneginf(log_first), 0.0, difference)
-
-
 def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
     log_spot = np.log(inputs.spot) - inputs.dividend_yield * inputs.time_to_expiry
     log_strike = np.log(inputs.strike) - inputs.rate * inputs.time_to_expiry
@@ -171,7 +163,7 @@ def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
         raise InputValidationError("discounted spot exceeds float range")
     if np.any(log_strike > _LOG_FLOAT_MAX):
         raise InputValidationError("discounted strike exceeds float range")
-    return log_spot, log_strike
+    return np.asarray(log_spot), np.asarray(log_strike)
 
 
 def _total_volatility(inputs: _Inputs) -> FloatArray:
@@ -184,10 +176,14 @@ def _total_volatility(inputs: _Inputs) -> FloatArray:
 
 def _standardized_terms(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
     return _standardized_log_terms(
-        np.log(inputs.spot)
-        - np.log(inputs.strike)
-        + inputs.rate * inputs.time_to_expiry
-        - inputs.dividend_yield * inputs.time_to_expiry,
+        log_forward(
+            inputs.spot,
+            inputs.strike,
+            inputs.time_to_expiry,
+            inputs.rate,
+            inputs.dividend_yield,
+            report_underflow=True,
+        ),
         _total_volatility(inputs),
     )
 
@@ -208,33 +204,82 @@ def _standardized_log_terms(
     with np.errstate(invalid="ignore"):
         d1_value = scaled_moneyness + 0.5 * sigma_root_time
         d2_value = scaled_moneyness - 0.5 * sigma_root_time
-    return d1_value, d2_value
+    return np.asarray(d1_value), np.asarray(d2_value)
 
 
-def _lognormal_price(
-    kind: OptionType,
-    log_asset: FloatArray,
-    log_strike: FloatArray,
-    log_moneyness: FloatArray,
-    total_volatility: FloatArray,
+def _lognormal_vega(
+    log_asset: FloatArray, first: FloatArray, root_time: FloatArray
 ) -> FloatArray:
-    """Shared discounted-log-asset kernel for spot and forward Black models."""
-    if kind is OptionType.CALL:
-        deterministic = _positive_difference(log_asset, log_strike)
-    else:
-        deterministic = _positive_difference(log_strike, log_asset)
-    regular = total_volatility > 0.0
-    if not np.any(regular):
-        return deterministic
-    first, second = _standardized_log_terms(log_moneyness, total_volatility)
-    if kind is OptionType.CALL:
-        log_first = log_asset + log_ndtr(first)
-        log_second = log_strike + log_ndtr(second)
-    else:
-        log_first = log_strike + log_ndtr(-second)
-        log_second = log_asset + log_ndtr(-first)
-    stochastic = _positive_difference(log_first, log_second)
-    return np.where(regular, stochastic, deterministic)
+    """Scale the density before exponentiating, including subnormal tails."""
+    with np.errstate(over="ignore", under="ignore"):
+        return np.asarray(
+            np.exp(
+                log_asset
+                - 0.5 * np.square(first)
+                - _LOG_SQRT_TWO_PI
+                + np.log(root_time)
+            ),
+            dtype=np.float64,
+        )
+
+
+def _scaled_normal(
+    value: FloatArray,
+    log_scale: FloatArray,
+    argument: FloatArray | None,
+    multiplier: FloatArray | None = None,
+    *,
+    tail_cutoff: float = -35.0,
+) -> FloatArray:
+    """Recover scaled tails without changing ordinary arithmetic or its errors."""
+    repair = np.abs(value) < np.finfo(np.float64).tiny
+    if argument is not None:
+        repair |= argument < tail_cutoff
+    repair &= np.isfinite(value)
+    if multiplier is not None:
+        repair &= multiplier != 0.0
+    if np.any(repair):
+        # Keep the direct ndtr diagnostics without changing SciPy's error state.
+        # Above 35 the log-CDF correction is negligible, even for a tiny scale;
+        # evaluating it could nevertheless introduce an erfc underflow event.
+        with np.errstate(under="ignore"):
+            exponent = log_scale[repair]
+            if argument is not None:
+                selected = argument[repair]
+                nonnegligible = selected <= 35.0
+                if np.any(nonnegligible):
+                    exponent[nonnegligible] += special.log_ndtr(selected[nonnegligible])
+            if multiplier is not None:
+                exponent += np.log(np.abs(multiplier[repair]))
+            replacement = np.exp(exponent)
+            if multiplier is not None:
+                replacement = np.copysign(replacement, multiplier[repair])
+            value[repair] = replacement
+    return value
+
+
+def _cancelling_carry(
+    asset_leg: FloatArray,
+    strike_leg: FloatArray,
+    rate: FloatArray,
+    dividend_yield: FloatArray,
+) -> NDArray[np.bool_]:
+    """Select finite, same-sign carry legs that need a price decomposition."""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        scale = np.maximum(np.abs(asset_leg), np.abs(strike_leg))
+        return np.asarray(
+            np.isfinite(scale)
+            & (scale > 0.0)
+            & (rate != 0.0)
+            & (dividend_yield != 0.0)
+            & ((rate > 0.0) == (dividend_yield > 0.0))
+            & (
+                np.abs(rate - dividend_yield)
+                <= 0.125 * np.maximum(np.abs(rate), np.abs(dividend_yield))
+            )
+            & (np.abs(asset_leg - strike_leg) <= 0.01 * scale),
+            dtype=np.bool_,
+        )
 
 
 def _scalar_lognormal_domain(asset: float, strike: float, time: float) -> bool:
@@ -252,18 +297,14 @@ def _scalar_lognormal_domain(asset: float, strike: float, time: float) -> bool:
 
 
 class _ScalarLognormal:
-    """Solve-local scalar specialization of the shared lognormal kernel.
+    """Solve-local state using the same pricing and vega kernels as public APIs.
 
-    Callers retain public validation and use this only in the conservative
-    finite domain, with 1e-100 <= sigma <= 1e100, default NumPy error modes,
-    and ignored SciPy underflow. The operation order follows _lognormal_price
-    and greeks, not algebraically
-    equivalent discounted-log moneyness or scalar exponentiation.
+    Callers retain the public path outside the conservative finite domain or
+    with nondefault error reporting, so unused Greek errors remain observable.
     """
 
     __slots__ = (
         "clamp",
-        "discounted_asset",
         "first",
         "kind",
         "log_asset",
@@ -289,30 +330,31 @@ class _ScalarLognormal:
         self.root_time = root_time
         self.clamp = clamp
         self.first = np.float64(0.0)
-        self.discounted_asset: np.float64 | None = None
 
     def price(self, volatility: float) -> float:
         total = np.float64(volatility) * self.root_time
         scaled = self.log_moneyness / total
         self.first = scaled + 0.5 * total
         second = scaled - 0.5 * total
-        if self.kind is OptionType.CALL:
-            log_first = self.log_asset + log_ndtr(self.first)
-            log_second = self.log_strike + log_ndtr(second)
-        else:
-            log_first = self.log_strike + log_ndtr(-second)
-            log_second = self.log_asset + log_ndtr(-self.first)
-        ratio = np.minimum(log_second - log_first, 0.0)
-        value = np.exp(log_first) * -np.expm1(ratio)
+        value = black_price(
+            self.kind is OptionType.CALL,
+            self.log_asset,
+            self.log_strike,
+            self.log_moneyness,
+            total,
+            self.first,
+            second,
+        )
         return float(np.maximum(value, 0.0) if self.clamp else value)
 
     def vega(self) -> float:
-        # Called only after residual and bracket exits, using the last price's
-        # d1. np.square matches the public kernel's ndarray ** 2 operation.
-        if self.discounted_asset is None:
-            self.discounted_asset = np.exp(self.log_asset)
-        density = np.exp(-0.5 * np.square(self.first)) / _SQRT_TWO_PI
-        return float(self.discounted_asset * density * self.root_time)
+        return float(
+            _lognormal_vega(
+                np.asarray(self.log_asset),
+                np.asarray(self.first),
+                np.asarray(self.root_time),
+            )
+        )
 
 
 def d1_d2(
@@ -355,14 +397,26 @@ def price_bounds(
         spot, strike, time_to_expiry, rate, 0.0, dividend_yield
     )
     log_spot, log_strike = _log_discounted_assets(inputs)
-    discounted_spot = np.exp(log_spot)
-    discounted_strike = np.exp(log_strike)
-    if kind is OptionType.CALL:
-        lower = _positive_difference(log_spot, log_strike)
-        upper = discounted_spot
-    else:
-        lower = _positive_difference(log_strike, log_spot)
-        upper = discounted_strike
+    x = log_forward(
+        inputs.spot,
+        inputs.strike,
+        inputs.time_to_expiry,
+        inputs.rate,
+        inputs.dividend_yield,
+    )
+    lower = intrinsic(kind is OptionType.CALL, log_spot, log_strike, x)
+    expiry_payoff = np.maximum(
+        inputs.spot - inputs.strike
+        if kind is OptionType.CALL
+        else inputs.strike - inputs.spot,
+        0.0,
+    )
+    lower = np.where(inputs.time_to_expiry == 0.0, expiry_payoff, lower)
+    upper = np.where(
+        inputs.time_to_expiry == 0.0,
+        inputs.spot if kind is OptionType.CALL else inputs.strike,
+        np.exp(log_spot if kind is OptionType.CALL else log_strike),
+    )
     return _to_public(lower), _to_public(upper)
 
 
@@ -392,15 +446,18 @@ def price(
         expiry_payoff = np.maximum(inputs.spot - inputs.strike, 0.0)
     else:
         expiry_payoff = np.maximum(inputs.strike - inputs.spot, 0.0)
-    result = _lognormal_price(
-        kind,
-        log_spot,
-        log_strike,
-        np.log(inputs.spot)
-        - np.log(inputs.strike)
-        + inputs.rate * inputs.time_to_expiry
-        - inputs.dividend_yield * inputs.time_to_expiry,
-        _total_volatility(inputs),
+    x = log_forward(
+        inputs.spot,
+        inputs.strike,
+        inputs.time_to_expiry,
+        inputs.rate,
+        inputs.dividend_yield,
+        report_underflow=True,
+    )
+    width = _total_volatility(inputs)
+    first, second = _standardized_log_terms(x, width)
+    result = black_price(
+        kind is OptionType.CALL, log_spot, log_strike, x, width, first, second
     )
 
     result = np.where(inputs.time_to_expiry == 0.0, expiry_payoff, result)
@@ -438,6 +495,7 @@ def greeks(
     total_volatility = _total_volatility(inputs)
     deterministic = (~expiry) & (total_volatility == 0.0)
     regular = (~expiry) & (total_volatility > 0.0)
+    has_regular = bool(np.any(regular))
 
     spot_greater = inputs.spot > inputs.strike
     spot_equal = inputs.spot == inputs.strike
@@ -446,8 +504,24 @@ def greeks(
         * np.finfo(np.float64).eps
         * np.maximum(np.maximum(np.abs(log_spot), np.abs(log_strike)), 1.0)
     )
-    forward_equal = np.abs(log_spot - log_strike) <= equality_tolerance
-    forward_greater = (log_spot > log_strike) & ~forward_equal
+    x = log_forward(
+        inputs.spot,
+        inputs.strike,
+        inputs.time_to_expiry,
+        inputs.rate,
+        inputs.dividend_yield,
+        report_underflow=has_regular,
+    )
+    equal_rates = inputs.rate == inputs.dividend_yield
+    forward_equal = np.where(
+        equal_rates,
+        spot_equal,
+        (~spot_equal) & (np.abs(x) <= equality_tolerance),
+    )
+    forward_greater = (
+        np.where(spot_equal, inputs.rate > inputs.dividend_yield, x > 0.0)
+        & ~forward_equal
+    )
 
     if kind is OptionType.CALL:
         expiry_weight = np.where(spot_greater, 1.0, np.where(spot_equal, 0.5, 0.0))
@@ -460,9 +534,6 @@ def greeks(
             * inputs.time_to_expiry
             * np.exp(-inputs.rate * inputs.time_to_expiry)
         )
-        theta_value = deterministic_weight * (
-            inputs.dividend_yield * discounted_spot - inputs.rate * discounted_strike
-        )
     else:
         expiry_weight = np.where(spot_greater, 0.0, np.where(spot_equal, -0.5, -1.0))
         deterministic_weight = np.where(
@@ -474,10 +545,46 @@ def greeks(
             * inputs.time_to_expiry
             * np.exp(-inputs.rate * inputs.time_to_expiry)
         )
-        theta_value = deterministic_weight * (
-            inputs.dividend_yield * discounted_spot - inputs.rate * discounted_strike
-        )
 
+    asset_carry = np.asarray(inputs.dividend_yield * discounted_spot)
+    strike_carry = np.asarray(inputs.rate * discounted_strike)
+    if np.any(deterministic):
+        asset_carry = _scaled_normal(asset_carry, log_spot, None, inputs.dividend_yield)
+        strike_carry = _scaled_normal(strike_carry, log_strike, None, inputs.rate)
+        scaled_rho = (
+            deterministic
+            & (deterministic_weight != 0.0)
+            & np.isfinite(rho_value)
+            & (np.abs(rho_value) < np.finfo(np.float64).tiny)
+        )
+        if np.any(scaled_rho):
+            rho_value = np.asarray(rho_value)
+            with np.errstate(under="ignore"):
+                rho_value[scaled_rho] = np.copysign(
+                    np.exp(
+                        log_strike[scaled_rho]
+                        + np.log(inputs.time_to_expiry[scaled_rho])
+                        + np.log(np.abs(deterministic_weight[scaled_rho]))
+                    ),
+                    deterministic_weight[scaled_rho],
+                )
+    theta_value = np.asarray(deterministic_weight * (asset_carry - strike_carry))
+    conditioned = (
+        deterministic
+        & (deterministic_weight != 0.0)
+        & _cancelling_carry(
+            asset_carry, strike_carry, inputs.rate, inputs.dividend_yield
+        )
+    )
+    if np.any(conditioned):
+        # Unlike a rounded difference of assets, expm1 retains narrow carry.
+        # Apply the small difference before the rate: rA itself may overflow
+        # even though both original carry legs and their difference are finite.
+        asset = discounted_spot[conditioned]
+        theta_value[conditioned] = deterministic_weight[conditioned] * (
+            (asset * -np.expm1(-x[conditioned])) * inputs.rate[conditioned]
+            - (inputs.rate[conditioned] - inputs.dividend_yield[conditioned]) * asset
+        )
     delta_value = np.where(
         deterministic, discount_yield * deterministic_weight, delta_value
     )
@@ -486,47 +593,141 @@ def greeks(
     gamma_value = np.zeros_like(inputs.spot)
     vega_value = np.zeros_like(inputs.spot)
 
-    if np.any(regular):
-        first, second = _standardized_terms(inputs)
+    if has_regular:
+        first, second = _standardized_log_terms(x, total_volatility)
         first = np.where(regular, first, 0.0)
         second = np.where(regular, second, 0.0)
         safe_time = np.where(regular, inputs.time_to_expiry, 1.0)
         safe_volatility = np.where(regular, inputs.volatility, 1.0)
         root_time = np.sqrt(safe_time)
         with np.errstate(over="ignore", under="ignore"):
-            density = np.exp(-0.5 * first**2) / _SQRT_TWO_PI
-            common_theta = (
-                -discounted_spot * density * safe_volatility / (2.0 * root_time)
+            log_density = -0.5 * np.square(first) - _LOG_SQRT_TWO_PI
+            common_theta = -np.exp(
+                log_spot
+                + log_density
+                + np.log(safe_volatility)
+                - np.log(2.0)
+                - np.log(root_time)
             )
-            regular_gamma = (
-                discount_yield * density / (inputs.spot * safe_volatility * root_time)
+            regular_gamma = np.exp(
+                -inputs.dividend_yield * inputs.time_to_expiry
+                + log_density
+                - np.log(inputs.spot)
+                - np.log(safe_volatility)
+                - np.log(root_time)
             )
-            regular_vega = discounted_spot * density * root_time
+            regular_vega = _lognormal_vega(log_spot, first, root_time)
+        sign = 1.0 if kind is OptionType.CALL else -1.0
+        first_argument = first if kind is OptionType.CALL else -first
+        second_argument = second if kind is OptionType.CALL else -second
+        delta_tail_cutoff = -35.0
         if kind is OptionType.CALL:
-            regular_delta = discount_yield * ndtr(first)
-            regular_rho = (
+            delta_probability = ndtr(first)
+        elif str(special.geterr()["underflow"]) == "ignore":
+            delta_probability = ndtr(first_argument)
+        else:
+            # Retain the original CDF diagnostics when explicitly requested,
+            # then repair survival probabilities lost to subtraction.
+            delta_probability = 1.0 - ndtr(first)
+            delta_tail_cutoff = 0.0
+        regular_delta = sign * _scaled_normal(
+            np.asarray(discount_yield * delta_probability),
+            -inputs.dividend_yield * inputs.time_to_expiry,
+            first_argument,
+            tail_cutoff=delta_tail_cutoff,
+        )
+        regular_rho = sign * _scaled_normal(
+            np.asarray(
                 inputs.strike
                 * inputs.time_to_expiry
                 * np.exp(-inputs.rate * inputs.time_to_expiry)
-                * ndtr(second)
+                * ndtr(second_argument)
+            ),
+            log_strike,
+            second_argument,
+            inputs.time_to_expiry,
+        )
+        # Retain the two theta CDF evaluations: SciPy error reporting is part
+        # of the public arithmetic, including when a carry coefficient is zero.
+        rate_leg = _scaled_normal(
+            np.asarray(
+                inputs.rate
+                * discounted_strike
+                * (rate_probability := ndtr(second_argument))
+            ),
+            log_strike,
+            second_argument,
+            inputs.rate,
+        )
+        yield_leg = _scaled_normal(
+            np.asarray(
+                inputs.dividend_yield
+                * discounted_spot
+                * (yield_probability := ndtr(first_argument))
+            ),
+            log_spot,
+            first_argument,
+            inputs.dividend_yield,
+        )
+        regular_theta = np.asarray(
+            common_theta - rate_leg + yield_leg
+            if kind is OptionType.CALL
+            else common_theta + rate_leg - yield_leg
+        )
+        conditioned = regular & _cancelling_carry(
+            yield_leg, rate_leg, inputs.rate, inputs.dividend_yield
+        )
+        saturated = conditioned & (rate_probability == 1.0) & (yield_probability == 1.0)
+        if np.any(saturated):
+            # Use one asset scale when both CDFs have reached unity; separately
+            # rounded asset scales would amplify error in the small carry.
+            # Normalize by q to retain tiny rates before applying the asset leg.
+            carry_rate = inputs.rate[saturated]
+            carry_yield = inputs.dividend_yield[saturated]
+            carry_factor = (carry_yield - carry_rate) / carry_yield + (
+                carry_rate / carry_yield
+            ) * -np.expm1(-x[saturated])
+            regular_theta[saturated] = (
+                common_theta[saturated] + sign * yield_leg[saturated] * carry_factor
             )
-            regular_theta = (
-                common_theta
-                - inputs.rate * discounted_strike * ndtr(second)
-                + inputs.dividend_yield * discounted_spot * ndtr(first)
+        conditioned &= ~saturated
+        if np.any(conditioned):
+            # Use the price identity only where the direct carry legs cancel.
+            # Deep ITM options instead retain the small discounted strike leg.
+            carry_rate = inputs.rate[conditioned]
+            price_log_spot = log_spot[conditioned]
+            price_log_strike = log_strike[conditioned]
+            log_scale = np.log(np.abs(carry_rate))
+            # Scale before pricing when the multiplier can rescue a rounded
+            # premium. Keep both shifted assets finite, including the inactive
+            # intrinsic leg evaluated by the pricing kernel.
+            scaled_price = (log_scale > 0.0) & (
+                np.maximum(price_log_spot, price_log_strike) + log_scale
+                <= _LOG_FLOAT_MAX
             )
-        else:
-            regular_delta = discount_yield * (ndtr(first) - 1.0)
-            regular_rho = (
-                -inputs.strike
-                * inputs.time_to_expiry
-                * np.exp(-inputs.rate * inputs.time_to_expiry)
-                * ndtr(-second)
+            log_scale = np.where(scaled_price, log_scale, 0.0)
+            regular_price = black_price(
+                kind is OptionType.CALL,
+                price_log_spot + log_scale,
+                price_log_strike + log_scale,
+                x[conditioned],
+                total_volatility[conditioned],
+                first[conditioned],
+                second[conditioned],
             )
-            regular_theta = (
-                common_theta
-                + inputs.rate * discounted_strike * ndtr(-second)
-                - inputs.dividend_yield * discounted_spot * ndtr(-first)
+            price_carry = np.copysign(regular_price, carry_rate)
+            price_carry[~scaled_price] = (
+                carry_rate[~scaled_price] * regular_price[~scaled_price]
+            )
+            carry_difference = carry_rate - inputs.dividend_yield[conditioned]
+            # Rescale the already conditioned asset leg, not a rounded delta.
+            # The selector guarantees a nonzero yield close to the rate.
+            regular_theta[conditioned] = (
+                common_theta[conditioned]
+                + price_carry
+                - sign
+                * (carry_difference / inputs.dividend_yield[conditioned])
+                * yield_leg[conditioned]
             )
 
         delta_value = np.where(regular, regular_delta, delta_value)

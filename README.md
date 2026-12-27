@@ -9,11 +9,12 @@ testing, and measured performance.
 ## Implemented scope
 
 - European call and put pricing with continuous dividends
-- Analytic Delta, Gamma, Vega, calendar Theta, and Rho
+- Analytic Delta, Gamma, Vega, calendar Theta, Rho, Vanna, Volga (Vomma),
+  calendar Charm, Speed, and calendar Color
 - Safeguarded implied volatility with no-arbitrage validation and diagnostics
 - NumPy broadcasting for heterogeneous batch pricing
 - Explicit expiry and zero-volatility conventions
-- Stable log-CDF tail evaluation for extreme moneyness
+- Conditioned forward moneyness, narrow-diffusion prices, and scaled tail risk
 - Typed command-line and Dash interfaces that delegate to the pricing package
 - Immutable market-data contracts and an offline, as-of bid/ask IV example
 - Dated curves, Black-76 pricing and IV, and bid/ask parity diagnostics
@@ -62,49 +63,52 @@ Greek conventions are explicit:
   by 100 for a one-percentage-point sensitivity.
 - Theta is calendar theta per year, so it is the negative derivative with
   respect to remaining maturity.
-- At expiry, price is exact intrinsic value. Delta uses 0.5 at the payoff kink;
-  Gamma, Vega, Theta, and Rho are reported as zero because their distributional
-  limits are not finite point sensitivities.
-- At zero volatility, price is the discounted deterministic payoff. First-order
-  sensitivities use one-sided limits and midpoint values at the deterministic
-  exercise boundary.
+- At expiry, spot price is exact intrinsic value. Delta uses +0.5 for calls
+  and -0.5 for puts at the payoff kink; Gamma, Vega, Theta, and Rho are zero
+  by operational convention, not a claim about every limiting derivative.
+- At zero effective volatility, price is the discounted deterministic payoff.
+  Delta, Theta, and Rho use exercise-side weights and midpoint boundary values;
+  Gamma and Vega are zero by convention.
+- `advanced_greeks` requires positive maturity and volatility with nonzero
+  computed diffusion width. Charm and Color, like Theta, differentiate with
+  respect to advancing calendar time, not increasing remaining maturity.
 
 ## Numerical design
 
-Pricing validates finite, broadcast-compatible inputs and rejects non-positive
-spot/strike, negative maturity, negative volatility, and discount factors that
-overflow IEEE-754 double precision. OTM tail terms are evaluated in log space
-with `log_ndtr` and `expm1`, reducing cancellation between nearly equal terms.
+Inputs are converted to binary64 and validated for finiteness, broadcasting,
+positive spot/strike, nonnegative maturity/volatility, and supported discount
+range. Near-equal spot/strike and opposing carry are conditioned before
+standardization. Pricing combines log-CDF subtraction with discounted intrinsic
+plus normalized OTM time value where cancellation requires it; Greek densities
+are scaled before final rounding. These are intentional numerical corrections,
+not bitwise compatibility with cancellation-damaged results.
 
-Implied volatility is solved only after checking the European no-arbitrage
-bounds:
+Black-76 accepts a positive discount factor `D` directly, including `D > 1`.
+Its zero-time or zero-volatility value is `D` times forward intrinsic; it never
+reconstructs a rate from `-log(D)/T`. Prices and IV residuals remain present
+values per underlying unit.
 
-$$
-\begin{aligned}
-\max(Se^{-qT}-Ke^{-rT},0) &\le C < Se^{-qT},\\
-\max(Ke^{-rT}-Se^{-qT},0) &\le P < Ke^{-rT}.
-\end{aligned}
-$$
+Spot IV uses safeguarded Newton/bisection; Black-76 IV uses bisection. Both
+check no-arbitrage bounds, expand a bracket up to `max_volatility`, and report
+the repriced value, signed residual, monetary scale, bracket, iterations, and
+termination reason. Invalid inputs raise `InputValidationError`, out-of-bound
+prices raise `NoArbitrageError`, and infinite-volatility, bracketing, or iteration
+failures raise `ImpliedVolatilityError` with distinct diagnostics.
 
-The solver expands a volatility bracket, accepts
-Newton updates only inside a safeguarded interior, and otherwise bisects.
-Success returns volatility, iteration count, residual, normalized residual,
-termination reason, final bracket, and the repriced value. Bound violations,
-infinite-volatility limits, bracket failures, and iteration failures are
-distinct exceptions.
+The default relative price tolerance is `1e-12` of a bound-derived monetary
+scale; spot IV also accepts an absolute tolerance (default zero). Lower-bound
+proximity can return zero IV. A `volatility_bracket` exit is not a price-residual
+certificate. Low Vega and rounded quotes limit recoverable volatility even when
+repricing is accurate. Scalar solve-local reuse is restricted to its numerical
+and error-reporting domain; observable NumPy/SciPy errors retain the public path.
 
-Ordinary scalar spot and Black-76 solves reuse discounted log terms within
-one solve. Extreme inputs and observable floating-point error modes retain
-the general pricing path. See [IV benchmarks](BENCHMARKS.md#scalar-inversion)
-for the isolated solver and an offline quote report.
+Signed portfolio exposures and P&L combine resolved binary inputs before final
+rounding, preserving small residual positions and execution fees after large
+offsets. Gross exposures remain unnetted; currencies never offset.
 
-Price convergence combines an absolute tolerance with a relative tolerance
-times a no-arbitrage-bound-derived monetary scale. The default absolute
-tolerance is zero, making identical economics produce the same implied
-volatility whether prices are quoted in dollars, cents, or normalized notional
-units. A narrow volatility bracket is a separate, explicitly reported stopping
-condition. This distinction matters for low-Vega options: a tiny normalized
-price residual does not imply many meaningful decimal places of volatility.
+See [Numerical policy](docs/numerics.md) for all Greek definitions, boundary and
+error-mode contracts, independent public-test error budgets, intentional
+corrections, and primary references. There is no all-input precision guarantee.
 
 ## Installation
 
@@ -584,14 +588,15 @@ The test suite validates:
 
 ## Performance
 
-The reference microbenchmark prices 10,000 heterogeneous calls. On the
-development machine, the scalar loop averaged 2.072 seconds and the vectorized
-path averaged 1.644 milliseconds—about a 1,261× speedup. This measures the
-intended amortization of Python conversion, validation, and call overhead; it is
-not treated as a cross-machine performance guarantee.
+The public microbenchmarks cover a 10,000-call scalar/broadcast comparison,
+scalar IV and a synthetic quote report, and hedge-grid preparation. Recorded
+timings in [BENCHMARKS.md](BENCHMARKS.md) describe their stated environments and
+revisions, not a fresh measurement of every numerical correction or a latency
+guarantee. Validation overhead, warmup, workload shape, error modes, and
+dependency versions matter; traced allocations are not process RSS.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for methodology, caveats, and reproduction
-commands.
+See [benchmark provenance and reproduction](docs/numerics.md#benchmark-provenance)
+before comparing performance or interpreting historical speedups.
 
 ## Architecture
 
