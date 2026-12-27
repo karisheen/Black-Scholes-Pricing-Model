@@ -44,8 +44,34 @@ infinite-volatility limit, not a finite IV quote.
   ITM cases and conditions close opposing carry legs separately. Higher risks
   retain polynomial factors before a tiny density is rounded away.
 
-These intentionally correct prices, bounds, Greeks, IV decisions, and downstream
-hedges or limits affected by lost carry, tail underflow, or cancellation. They
+### Optimized scalar evaluation
+
+The scalar paths remove broadcast masks, temporary arrays, and repeated setup,
+not the conditioning above. Eligible scalar forward distances still use `log1p`
+for close ratios; opposing carry cancellation falls back to the Decimal repair.
+Eligible scalar prices retain the degree-17 expansion, 48-step continued
+fraction, overlap blends, and operation order of the normalized array formulas.
+Extreme scales, zero widths, and the direct-upper-bound transition retain the
+full kernel. NumPy exponential functions and intrinsic signed-zero conventions
+are retained rather than replaced with a different approximation.
+
+For ordinary built-in float inputs, `value_and_greeks` can evaluate price and
+first Greeks without repeated broadcast setup. Its admission checks exclude
+expiry, zero width, extreme scales and tails, close same-sign carry rates that
+need conditioned Theta, and nondefault diagnostic modes. Higher risks still use
+their scaled-density formulas. Outside these domains the full validated paths
+remain in use. Where validation is shared instead, it is restricted to stable
+inputs and diagnostic modes that cannot invoke warning/callback mutation
+between price and Greek evaluation. Observable modes retain separate calls.
+
+These optimizations do not change public scalar/array shapes, Greek units,
+boundary conventions, validation, or IV termination rules. Exact equality in
+the benchmark fixtures is narrower evidence than all-domain or cross-platform
+bitwise equivalence.
+
+The conditioned formulas intentionally correct prices, bounds, Greeks, IV
+decisions, and downstream hedges or limits affected by lost carry, tail underflow,
+or cancellation. They
 are not a promise of bitwise agreement with older arithmetic or across platforms.
 They also cannot recover information already lost when inputs were rounded.
 
@@ -183,6 +209,20 @@ resolved factors are rounded only at the requested reporting level. Integral
 inputs, including supported NumPy integer scalars, retain their integer values
 without conversion through binary64; supplied `Fraction` values remain exact.
 Floating-point inputs retain their resolved binary values.
+
+The optimized portfolio path represents ordinary binary products as an integer
+numerator and a power-of-two denominator. It multiplies integers, aligns
+denominator exponents for signed sums, and rounds the exact ratio only at the
+requested reporting level; neither large integer is first converted to float.
+This avoids repeated rational normalization without replacing exact netting
+with floating-point summation. Supported non-binary values retain the `Fraction`
+path, including groups mixing rational and binary rows. A one-row group can
+reuse its already rounded exposure because it has the same exact terms. Gross
+columns remain nonnegative and unnetted, currency groups remain separate, and
+position/source order is unchanged. No volatility-source caching or merging of
+equal contracts precedes source resolution. P&L's exact products and residual
+semantics remain unchanged.
+
 This preserves a unit residual in quantities $(2^{54},1,-2^{54})$, avoids phantom
 risk in $(1,2,-3)$ and integral counts $(2^{53},1,-(2^{53}+1))$, and retains fees
 when equal marks and executions cancel. Position limits use the same exact
@@ -239,29 +279,40 @@ need a step and precision budget; they do not certify behavior at expiry or a ki
 
 ## Benchmark provenance
 
-[`BENCHMARKS.md`](../BENCHMARKS.md) records historical workload-specific results.
-The 10,000-call comparison includes validation in both scalar and broadcast paths;
-its reported CPython 3.13.5/NumPy 2.5.1 timings measure amortized call overhead,
-not all-input throughput. The scalar-IV and hedge-preparation tables identify an
-Intel i5-7360U, Python 3.13.5, NumPy 2.5.1, SciPy 1.18.0, one math thread, and
-comparison revisions. Those results do not certify the latency of subsequent
-conditioning or exact signed-aggregation changes.
+[`BENCHMARKS.md`](../BENCHMARKS.md#corrected-reference-scenario-comparison)
+compares the merged corrected reference
+`20acaace90e75614e5c7218f1a95969cf437b49a` with the optimized checkout using
+[`benchmarks/scenarios.py`](../benchmarks/scenarios.py). Its synthetic signed
+portfolios cover 48 positions over three scenarios, 96 distinct contracts over
+two shocks, and a three-position control. Complete ordered input/output proofs
+matched exactly, including float values, currency groups, and scalar Greeks;
+stateful-source, validation, netting, deep-wing, and immutability checks are
+outside timing. This is not a new independent mathematical error budget.
 
-Public drivers, from the repository root:
+The calibrated comparison used an Intel i5-7360U, Python 3.13.5, NumPy 2.5.1,
+SciPy 1.18.0, one math thread, and enabled GC. Two ABBA blocks give four fresh
+processes per side. Each workload's first invocation is recorded separately,
+then five warm calls per process supply 20 pooled samples per side. Wall p50/p95
+use nearest rank; CPU uses the pooled sample median. No host swapout-counter
+change was recorded across those intervals. Small, process-clustered samples,
+scheduling, thermal state, hardware, and dependencies limit interpretation;
+p99 from 20 samples is the maximum, not a reliable tail-latency estimate.
+
+Use the same absolute path to the optimized checkout's public driver from
+each checkout, with `PYTHONPATH=src` selecting that checkout's library. The
+benchmark guide gives the full ABBA command and proof-comparison instructions.
+For one local invocation from the repository root:
 
 ```bash
-uv run --group benchmark pytest benchmarks/test_pricing_benchmarks.py --benchmark-only
-PYTHONPATH=src uv run python benchmarks/iv.py
-PYTHONPATH=src uv run python benchmarks/hedge_grid.py
+PYTHONPATH=src .venv/bin/python "$PWD/benchmarks/scenarios.py"
 ```
 
-`iv.py` uses synthetic in-memory inputs, one warmup, and five timed samples,
-excluding setup and result checks. Its quote report includes an invalid ask and
-sparse-fit refusal, not a successful full calibration. `hedge_grid.py` uses one
-untimed reference, three wall samples, and a separate traced-allocation run;
-its default sample count differs from the historical comparison protocol.
-Traced allocations are not RSS, and a prepared-policy control is not an
-end-to-end hedging speedup. Compare like workloads, settings, dependencies, and
-warmup/sample protocols with the same driver; retain correctness checks before
-interpreting timing. No cross-machine precision, speedup, or latency guarantee
-follows from these benchmarks.
+The guide keeps separate corrected-reference IV, quote-report, array-preparation,
+and prepared-policy controls distinct from the scenario samples. The initial
+prepared-policy control regressed; an isolated nine-warm-call follow-up was
+nearly unchanged. Neither establishes reliable prepared-policy acceleration or
+an end-to-end hedge speedup. Historical scalar/broadcast, solve-local IV, and slab-preparation
+tables retain their original labels and comparison revisions. Older
+pre-correction results can be faster while producing different numerical
+results; they are not like-for-like baselines. Traced allocations are not RSS.
+No universal throughput, precision, or latency guarantee follows.

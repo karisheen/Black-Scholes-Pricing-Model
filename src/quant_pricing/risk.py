@@ -19,7 +19,7 @@ from itertools import pairwise
 from math import exp, frexp, fsum, isfinite, ldexp, log, pi, sqrt
 from numbers import Integral, Real
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, TypeAlias
 
 import numpy as np
 
@@ -326,6 +326,19 @@ class RiskReport:
     vol_buckets: tuple[float, ...]
 
 
+# Binary terms retain an integer numerator and a denominator exponent, without
+# reducing products. Non-binary real inputs keep the existing Fraction path.
+_ExposureTerms: TypeAlias = tuple[Fraction | tuple[int, int], ...]
+_ResolvedRisk: TypeAlias = tuple[PositionRisk, _ExposureTerms]
+
+
+def _dyadic(value: float | Integral) -> tuple[int, int]:
+    if isinstance(value, float):
+        numerator, denominator = float(value).as_integer_ratio()
+        return numerator, denominator.bit_length() - 1
+    return int(value), 0
+
+
 def _exact(value: float | Integral | Fraction) -> Fraction:
     if isinstance(value, Fraction):
         return value
@@ -334,7 +347,15 @@ def _exact(value: float | Integral | Fraction) -> Fraction:
     return Fraction.from_float(float(value))
 
 
-def _rounded(value: Fraction) -> float:
+def _rounded(value: Fraction | tuple[int, int]) -> float:
+    if isinstance(value, tuple):
+        numerator, power = value
+        try:
+            # Integer true division rounds the exact ratio once, including
+            # subnormals; converting either integer to float first would not.
+            return numerator / (1 << power)
+        except OverflowError:
+            return float("inf") if numerator > 0 else -float("inf")
     try:
         return float(value)
     except OverflowError:
@@ -343,9 +364,56 @@ def _rounded(value: Fraction) -> float:
 
 def _exposure_terms(
     position: Position, spot: float, greek: RiskGreeks
-) -> tuple[Fraction, ...]:
+) -> _ExposureTerms:
     # Keep the resolved row's factors exact until the requested reporting level.
     # Summing already-rounded row exposures can invent risk even in a flat book.
+    greeks = (
+        greek.price,
+        greek.delta,
+        greek.gamma,
+        greek.vega,
+        greek.theta,
+        greek.rho,
+        greek.vanna,
+        greek.volga,
+        greek.charm,
+        greek.speed,
+        greek.color,
+    )
+    if all(
+        isinstance(value, (float, Integral))
+        for value in (position.contracts, position.contract.multiplier, spot, *greeks)
+    ):
+        quantity_n, quantity_e = _dyadic(position.contracts)
+        multiplier_n, multiplier_e = _dyadic(position.contract.multiplier)
+        spot_n, spot_e = _dyadic(spot)
+        binary_units = quantity_n * multiplier_n, quantity_e + multiplier_e
+        delta_units = binary_units[0] * spot_n, binary_units[1] + spot_e
+        gamma_units = delta_units[0] * spot_n, delta_units[1] + spot_e
+        speed_units = gamma_units[0] * spot_n, gamma_units[1] + spot_e
+        scales = (
+            binary_units,
+            delta_units,
+            gamma_units,
+            binary_units,
+            binary_units,
+            binary_units,
+            delta_units,
+            binary_units,
+            delta_units,
+            speed_units,
+            gamma_units,
+        )
+        return (
+            *(
+                (scale[0] * numerator, scale[1] + power)
+                for scale, (numerator, power) in zip(
+                    scales, map(_dyadic, greeks), strict=True
+                )
+            ),
+            (abs(binary_units[0]) * spot_n, delta_units[1]),
+            (abs(quantity_n), quantity_e),
+        )
     quantity = _exact(position.contracts)
     units = quantity * _exact(position.contract.multiplier)
     s = _exact(spot)
@@ -367,13 +435,8 @@ def _exposure_terms(
     )
 
 
-def _rounded_exposure(values: tuple[Fraction, ...]) -> Exposure:
-    return Exposure(
-        **{
-            field.name: _rounded(value)
-            for field, value in zip(fields(Exposure), values, strict=True)
-        }
-    )
+def _rounded_exposure(values: _ExposureTerms) -> Exposure:
+    return Exposure(*map(_rounded, values))
 
 
 def _position_risk(
@@ -382,7 +445,7 @@ def _position_risk(
     inputs: Mapping[Underlying, RiskInputs],
     scenario: RiskScenario,
     buckets: tuple[float, ...],
-) -> tuple[PositionRisk, tuple[Fraction, ...]]:
+) -> _ResolvedRisk:
     contract = position.contract
     currency = contract.underlying.currency
     if contract.exercise_style != "european" or (
@@ -463,12 +526,45 @@ def value_portfolio(
 
 
 def _sum_signed(values: list[float]) -> float:
+    if all(isinstance(value, (float, Integral)) for value in values):
+        return _sum_exposure_column(tuple(map(_dyadic, values)))
     return _rounded(sum((_exact(value) for value in values), Fraction()))
 
 
-def _sum_exposures(exposures: list[tuple[Fraction, ...]]) -> Exposure:
-    return _rounded_exposure(
-        tuple(sum(column, Fraction()) for column in zip(*exposures, strict=True))
+def _sum_exposure_column(values: _ExposureTerms) -> float:
+    numerator = power = 0
+    for value in values:
+        if isinstance(value, Fraction):
+            # A group can mix ordinary binary rows and rational quantities.
+            return _rounded(
+                sum(
+                    (
+                        term
+                        if isinstance(term, Fraction)
+                        else Fraction(term[0], 1 << term[1])
+                        for term in values
+                    ),
+                    Fraction(),
+                )
+            )
+        term_n, term_e = value
+        if term_e > power:
+            numerator <<= term_e - power
+            power = term_e
+        else:
+            term_n <<= power - term_e
+        numerator += term_n
+    return _rounded((numerator, power))
+
+
+def _sum_exposures(exposures: list[_ResolvedRisk]) -> Exposure:
+    if len(exposures) == 1:
+        return exposures[0][0].exposure
+    return Exposure(
+        *(
+            _sum_exposure_column(column)
+            for column in zip(*(terms for _, terms in exposures), strict=True)
+        )
     )
 
 
@@ -488,24 +584,25 @@ def scenario_portfolio(
     if any(left >= right for left, right in pairwise(buckets)):
         raise InputValidationError("vol bucket edges must be strictly increasing")
     rows: list[PositionRisk] = []
-    totals: dict[str, list[tuple[Fraction, ...]]] = {}
-    underlyings: dict[Underlying, list[tuple[Fraction, ...]]] = {}
-    expiries: dict[tuple[str, datetime], list[tuple[Fraction, ...]]] = {}
-    strikes: dict[tuple[str, Underlying, float], list[tuple[Fraction, ...]]] = {}
-    volatility: dict[tuple[str, int], list[tuple[Fraction, ...]]] = {}
+    totals: dict[str, list[_ResolvedRisk]] = {}
+    underlyings: dict[Underlying, list[_ResolvedRisk]] = {}
+    expiries: dict[tuple[str, datetime], list[_ResolvedRisk]] = {}
+    strikes: dict[tuple[str, Underlying, float], list[_ResolvedRisk]] = {}
+    volatility: dict[tuple[str, int], list[_ResolvedRisk]] = {}
     for position in portfolio.positions:
-        row, terms = _position_risk(position, as_of, inputs, scenario, buckets)
+        resolved = _position_risk(position, as_of, inputs, scenario, buckets)
+        row = resolved[0]
         rows.append(row)
         contract = row.position.contract
         currency = contract.quote_currency
         expiry_key = (currency, contract.expiry)
         strike_key = (currency, contract.underlying, contract.strike)
         vol_key = (currency, row.vol_bucket)
-        totals.setdefault(currency, []).append(terms)
-        underlyings.setdefault(contract.underlying, []).append(terms)
-        expiries.setdefault(expiry_key, []).append(terms)
-        strikes.setdefault(strike_key, []).append(terms)
-        volatility.setdefault(vol_key, []).append(terms)
+        totals.setdefault(currency, []).append(resolved)
+        underlyings.setdefault(contract.underlying, []).append(resolved)
+        expiries.setdefault(expiry_key, []).append(resolved)
+        strikes.setdefault(strike_key, []).append(resolved)
+        volatility.setdefault(vol_key, []).append(resolved)
     return RiskReport(
         as_of,
         scenario,

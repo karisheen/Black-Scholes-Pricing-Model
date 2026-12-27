@@ -16,10 +16,10 @@ contract.
 Reproduce the run with:
 
 ```bash
-uv run pytest benchmarks/test_pricing_benchmarks.py --benchmark-only
+uv run --group benchmark pytest benchmarks/test_pricing_benchmarks.py --benchmark-only
 ```
 
-## Reference run
+## Historical scalar/broadcast reference
 
 On the development machine with CPython 3.13.5 and NumPy 2.5.1:
 
@@ -35,7 +35,111 @@ amortizes that overhead and moves the distribution calculations into compiled
 NumPy/SciPy kernels. Results will vary by hardware and dependency version, so CI
 does not enforce a fragile wall-clock threshold.
 
-## Scalar inversion
+## Corrected-reference scenario comparison
+
+This comparison uses the merged, numerically corrected reference
+`20acaace90e75614e5c7218f1a95969cf437b49a` (A) and the current optimized checkout
+(B). It measures signed portfolio scenarios, not a universal pricing speedup.
+The public driver is [`benchmarks/scenarios.py`](benchmarks/scenarios.py);
+its inputs are synthetic and in memory.
+
+| Workload | A warm p50 / p95 (ms) | B warm p50 / p95 (ms) | A → B CPU median (ms) |
+| --- | ---: | ---: | ---: |
+| 48 positions, three scenarios | 170.559 / 241.561 | 22.698 / 23.587 | 170.227 → 22.620 |
+| 96 distinct contracts, two shocks | 231.811 / 250.834 | 28.884 / 38.751 | 232.676 → 28.819 |
+| Three positions, three scenarios | 11.151 / 11.360 | 1.346 / 1.511 | 11.102 → 1.343 |
+
+The three-scenario workloads include an unchanged-market scenario and two
+shocks. The measurements used an Intel i5-7360U, Python 3.13.5, NumPy 2.5.1,
+SciPy 1.18.0, one math thread, and enabled garbage collection. Two ABBA blocks
+give four fresh processes per side. Each process records a first invocation
+per workload, excludes it from warm statistics, then records five warm calls.
+The first invocation is not interpreter startup: the workloads share that
+process. Wall p50/p95 are nearest-rank quantiles of the pooled 20 warm samples
+per side; CPU figures are medians of the pooled process-CPU samples.
+
+Input and complete ordered-output proofs matched exactly between sides,
+including binary float values, signed currency-separated groups, and scalar
+Greeks. Untimed controls cover stateful volatility-source call order, exact
+netting, deep wings, validation, and immutable inputs/outputs. Fixtures, imports,
+and correctness checks are outside timing. This is equality evidence for these
+fixtures, not an all-input precision proof.
+
+No host swapout-counter change was recorded across these measurement intervals.
+That does not establish an otherwise idle host or eliminate scheduling, thermal,
+or frequency effects. Twenty warm observations from four processes are a small,
+clustered sample: nearest-rank p99 would be the maximum, not a dependable tail
+latency estimate. Hardware and dependency changes can materially alter results.
+
+### Reproduce with one public driver
+
+Install each checkout from its locked environment. Put the corrected reference
+at `../corrected-reference`, then run this from the optimized checkout. Both
+sides execute the same absolute driver path, while `PYTHONPATH=src` selects the
+library in the working checkout. Keep tracing off and GC enabled.
+
+```bash
+OPTIMIZED="$PWD"
+REFERENCE="$(cd ../corrected-reference && pwd)"
+DRIVER="$OPTIMIZED/benchmarks/scenarios.py"
+OUTPUT="$OPTIMIZED/scenario-samples"
+mkdir -p "$OUTPUT"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+
+run=0
+for side in A B B A A B B A; do
+  run=$((run + 1))
+  checkout="$OPTIMIZED"
+  if [ "$side" = A ]; then checkout="$REFERENCE"; fi
+  (cd "$checkout" && PYTHONPATH=src .venv/bin/python "$DRIVER") \
+    > "$OUTPUT/$run-$side.json"
+done
+```
+
+Compare every workload's `checks` object and `source_and_validation_controls`
+across all eight outputs before comparing timings. Pool only `warm_samples`
+for each side; convert nanoseconds to milliseconds. For 20 sorted wall samples,
+nearest-rank p50 and p95 are entries 10 and 19; the CPU median averages entries
+10 and 11. Keep `first_call` separate.
+
+### Separate corrected-reference controls
+
+Separate measurements against the same corrected reference, not samples pooled
+with the scenario table above, gave these warm wall p50 controls:
+
+| Workload | Corrected reference → optimized (ms) |
+| --- | ---: |
+| Ten mixed spot IV solves | 57.989 → 8.597 |
+| Four-quote bid/mid/ask report | 63.340 → 6.954 |
+| 65 × 1,024 market preparation | 53.226 → 53.169 |
+| Already-prepared hedge policy/cost grid | 14.713 → 14.966 |
+| 129 × 2,048 market preparation, separate extra run | 180.174 → 178.334 |
+| 67 × 1,003 market preparation, separate extra run | 51.217 → 49.868 |
+
+The prepared policy/cost-grid control had a paired median gain of **−10.9% wall**
+and **−1.4% CPU** (positive would favor the optimized side). Paired process-median
+gains are not the percentage change between pooled p50s. Thus the inversion and
+scenario improvements do not establish an array-kernel or end-to-end hedge
+speedup. The quote report includes an invalid ask and sparse-fit refusal, not a
+successful full calibration.
+
+An isolated follow-up used nine warm calls per process over two ABBA blocks,
+again excluding first invocations, with no pooling into either table above.
+Warm p50 was **52.999 → 52.153 ms** for 65 × 1,024 preparation,
+**14.787 → 14.785 ms** for the already-prepared policy/cost grid, and
+**48.519 → 22.190 ms** for 128 scalar prices. The policy control's paired median
+gain was **+0.4% wall** and **+0.8% CPU**, with individual pairs moving in both
+directions. Together these controls do not support a reliable prepared-policy
+acceleration claim.
+
+An original pre-correction comparison was faster in absolute terms: **3.419 ms**
+for the ten IV solves, **4.480 ms** for the four-quote report, and **31.343 ms**
+for the 48-position scenario workload. Those revisions produced different
+numerical results. They are historical context, not like-for-like baselines
+for the corrected-reference comparison.
+
+## Historical scalar inversion
 
 From each locked checkout, run `PYTHONPATH=src .venv/bin/python /absolute/path/to/benchmarks/iv.py`
 using the same script from the newer tree. Compare the `checks` objects before
@@ -56,6 +160,9 @@ pricing, provider latency or peak memory. A tight price residual alone does
 not establish accurate volatility when Vega is small.
 
 ## Hedge market preparation
+
+The following is a historical slab-preparation comparison, separate from the
+corrected-reference measurements above.
 
 `prepare_market` can evaluate whole rows in slabs on large grids. It keeps all
 Greek calculations and immutable outputs. The target is 32,768 cells per slab,

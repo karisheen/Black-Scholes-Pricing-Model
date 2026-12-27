@@ -440,6 +440,10 @@ def price(
     inputs = _validate_and_broadcast(
         spot, strike, time_to_expiry, rate, volatility, dividend_yield
     )
+    return _price_from_inputs(kind, inputs)
+
+
+def _price_from_inputs(kind: OptionType, inputs: _Inputs) -> NumericResult:
     log_spot, log_strike = _log_discounted_assets(inputs)
 
     if kind is OptionType.CALL:
@@ -486,6 +490,10 @@ def greeks(
     inputs = _validate_and_broadcast(
         spot, strike, time_to_expiry, rate, volatility, dividend_yield
     )
+    return _greeks_from_inputs(kind, inputs)
+
+
+def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
     log_spot, log_strike = _log_discounted_assets(inputs)
     discounted_spot = np.exp(log_spot)
     discounted_strike = np.exp(log_strike)
@@ -745,6 +753,113 @@ def greeks(
     )
 
 
+def _default_special_errors() -> bool:
+    return all(
+        str(action) == ("raise" if name == "memory" else "ignore")
+        for name, action in special.geterr().items()
+    )
+
+
+def _stable_valuation_input(value: object) -> bool:
+    return type(value) in (float, int, np.float64) or (
+        type(value) is np.ndarray and value.dtype == np.float64
+    )
+
+
+def _scalar_valuation(
+    kind: OptionType,
+    spot: object,
+    strike: object,
+    time: object,
+    rate: object,
+    volatility: object,
+    dividend_yield: object,
+) -> Valuation | None:
+    if not (
+        type(spot) is float
+        and type(strike) is float
+        and type(time) is float
+        and type(rate) is float
+        and type(volatility) is float
+        and type(dividend_yield) is float
+    ):
+        return None
+    # Keep extreme scales, boundaries and observable diagnostics on the full
+    # kernels. These bounds also exclude scaled-normal tail repairs.
+    if not (
+        1e-10 <= spot <= 1e10
+        and 1e-10 <= strike <= 1e10
+        and 1e-10 <= time <= 1e10
+        and 1e-10 <= volatility <= 1e10
+        and (rate == 0.0 or 1e-10 <= abs(rate) <= 1e10)
+        and (dividend_yield == 0.0 or 1e-10 <= abs(dividend_yield) <= 1e10)
+        and abs(rate * time) <= 50.0
+        and abs(dividend_yield * time) <= 50.0
+        and np.geterr()
+        == {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+        and _default_special_errors()
+    ):
+        return None
+    # The full Greek kernel conditions close same-sign carry legs. Reject its
+    # rate selector before doing any work, even if the legs would not cancel.
+    if (
+        rate != 0.0
+        and dividend_yield != 0.0
+        and (rate > 0.0) == (dividend_yield > 0.0)
+        and abs(rate - dividend_yield) <= 0.125 * max(abs(rate), abs(dividend_yield))
+    ):
+        return None
+
+    s, k, t, r, v, q = (
+        np.float64(spot),
+        np.float64(strike),
+        np.float64(time),
+        np.float64(rate),
+        np.float64(volatility),
+        np.float64(dividend_yield),
+    )
+    root_time = np.sqrt(t)
+    width = v * root_time
+    x = log_forward(s, k, t, r, q, report_underflow=True)
+    scaled = x / width
+    first = scaled + 0.5 * width
+    second = scaled - 0.5 * width
+    if abs(first) > 20.0 or abs(second) > 20.0:
+        return None
+
+    log_s = np.log(s)
+    log_spot = log_s - q * t
+    log_strike = np.log(k) - r * t
+    result = black_price(
+        kind is OptionType.CALL, log_spot, log_strike, x, width, first, second
+    )
+    log_root = np.log(root_time)
+    log_volatility = np.log(v)
+    log_density = -0.5 * np.square(first) - _LOG_SQRT_TWO_PI
+    common_theta = -np.exp(
+        log_spot + log_density + log_volatility - np.log(2.0) - log_root
+    )
+    gamma = np.exp(-q * t + log_density - log_s - log_volatility - log_root)
+    vega = np.exp(log_spot - 0.5 * np.square(first) - _LOG_SQRT_TWO_PI + log_root)
+    call = kind is OptionType.CALL
+    sign = 1.0 if call else -1.0
+    first_probability = ndtr(first if call else -first)
+    second_probability = ndtr(second if call else -second)
+    delta = sign * (np.exp(-q * t) * first_probability)
+    rho = sign * (k * t * np.exp(-r * t) * second_probability)
+    rate_leg = r * np.exp(log_strike) * second_probability
+    yield_leg = q * np.exp(log_spot) * first_probability
+    theta = (
+        common_theta - rate_leg + yield_leg
+        if call
+        else common_theta + rate_leg - yield_leg
+    )
+    return Valuation(
+        float(np.maximum(result, 0.0)),
+        Greeks(float(delta), float(gamma), float(vega), float(theta), float(rho)),
+    )
+
+
 def value_and_greeks(
     option_type: OptionType | str,
     spot: ArrayLike,
@@ -755,6 +870,45 @@ def value_and_greeks(
     dividend_yield: ArrayLike = 0.0,
 ) -> Valuation:
     """Return an option price and all supported analytic Greeks."""
+
+    if type(option_type) in (OptionType, str):
+        kind = OptionType.parse(option_type)
+        scalar = _scalar_valuation(
+            kind,
+            spot,
+            strike,
+            time_to_expiry,
+            rate,
+            volatility,
+            dividend_yield,
+        )
+        if scalar is not None:
+            return scalar
+        # Warning and error callbacks can mutate arrays or diagnostic modes
+        # during pricing. Raising instead exits before Greeks are reached.
+        error_modes = np.geterr()
+        if (
+            error_modes["under"] == "ignore"
+            and all(action in ("ignore", "raise") for action in error_modes.values())
+            and _default_special_errors()
+            and all(
+                _stable_valuation_input(value)
+                for value in (
+                    spot,
+                    strike,
+                    time_to_expiry,
+                    rate,
+                    volatility,
+                    dividend_yield,
+                )
+            )
+        ):
+            inputs = _validate_and_broadcast(
+                spot, strike, time_to_expiry, rate, volatility, dividend_yield
+            )
+            return Valuation(
+                _price_from_inputs(kind, inputs), _greeks_from_inputs(kind, inputs)
+            )
 
     return Valuation(
         price=price(
