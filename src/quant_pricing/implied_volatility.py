@@ -8,6 +8,7 @@ from typing import Literal, TypeAlias
 
 import numpy as np
 
+from quant_pricing._black import log_forward
 from quant_pricing.black_scholes import (
     OptionType,
     _scalar_lognormal_domain,
@@ -234,7 +235,13 @@ def implied_volatility(
             kind,
             log_spot - yield_time,
             log_strike - rate_time,
-            log_spot - log_strike + rate_time - yield_time,
+            log_forward(
+                np.float64(spot_value),
+                np.float64(strike_value),
+                np.float64(time_value),
+                np.float64(rate_value),
+                np.float64(yield_value),
+            ),
             np.sqrt(np.float64(time_value)),
             clamp=True,
         )

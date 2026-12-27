@@ -1,0 +1,267 @@
+# Numerical policy
+
+The public spot and Black-76 kernels use binary64 arithmetic. Accuracy budgets
+below belong to specified public test cases, not every finite input. Decimal
+inputs are converted to binary64; a longer decimal quote does not make the API
+an arbitrary-precision solver. Mathematical prices, quote precision, numerical
+error, and model risk are separate concerns.
+
+## Price geometry and intentional corrections
+
+Write $A=Se^{-qT}$, $B=Ke^{-rT}$, $x=\log(S/K)+(r-q)T$, and
+$w=\sigma\sqrt{T}$ for spot BSM. Black-76 instead uses $A=DF$, $B=DK$,
+$x=\log(F/K)$, with the supplied positive discount factor $D$ unchanged.
+In either case $d_1=x/w+w/2$ and $d_2=x/w-w/2$ when $w>0$.
+Call bounds are $\max(A-B,0)\le C\le A$; put bounds are
+$\max(B-A,0)\le P\le B$. At positive maturity the upper bound is the
+infinite-volatility limit, not a finite IV quote.
+
+- Close ratios use `log1p` on the original asset/strike difference, not the
+  difference of rounded asset logs. Opposing log-ratio and carry cancellation
+  receives a local high-precision repair using the exact binary inputs,
+  isolated from the caller's Decimal context. Equal and adjacent rates must
+  not erase narrow forward distance or turn a nonzero density into an ATM one.
+- Prices use discounted intrinsic plus normalized OTM time value. With
+  $m=|x|/w$ and $t=w/2$, well-separated tails use a Mills-ratio
+  continued-fraction divided difference with 48 iterations, independent of
+  the other lanes in a broadcast. It blends with the central representation
+  over $4\le m-t\le5$ and is used alone beyond five, avoiding cancellation
+  in either a Mills-ratio subtraction or $1-mR(m)$. Small widths use an odd
+  expansion through degree 17, blended into separated scaled normal terms
+  over $0.1\le t\le0.2$. These overlapping handoffs avoid a discrete rounding
+  jump between equivalent formulas. The geometric monetary scale is multiplied
+  separately when representable, with log scaling only when an intermediate would underflow
+  or overflow. Complementary normal distances between five and six blend
+  into a direct-upper-bound formula to avoid a rounding jump at the handoff.
+  When both distances are at least six, prices only subtract the two scaled
+  normal tails from the direct discounted upper bound. This avoids
+  geometric-scale rounding above that bound and overflowing intermediate
+  asset products. Adjacent widths and transitions between these formulas
+  have dedicated regressions.
+- Density-based Greeks combine scales before rounding. Tail probabilities
+  receive scaled log-CDF repairs, including small put Delta without subtracting
+  a rounded CDF from one. Theta preserves a small discounted carry leg in deep
+  ITM cases and conditions close opposing carry legs separately. Higher risks
+  retain polynomial factors before a tiny density is rounded away.
+
+These intentionally correct prices, bounds, Greeks, IV decisions, and downstream
+hedges or limits affected by lost carry, tail underflow, or cancellation. They
+are not a promise of bitwise agreement with older arithmetic or across platforms.
+They also cannot recover information already lost when inputs were rounded.
+
+The normalization and call/put time-value symmetries follow
+[Jäckel, *Let's be rational*, §2, equations (2.1)–(2.6)](http://www.jaeckel.org/LetsBeRational.pdf).
+The Mills-ratio representation and small-width expansion are motivated by
+[§6, especially (6.10)–(6.14)](http://www.jaeckel.org/LetsBeRational.pdf).
+This is not Jäckel's complete four-region implementation or his rational/Householder
+IV algorithm, and does not inherit its iteration or precision claims. Special
+functions are supplied by SciPy: [`log_ndtr`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.log_ndtr.html)
+is the logarithmic normal CDF, and [`erfcx`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.erfcx.html)
+is the scaled complementary error function, avoiding a separately underflowed
+`erfc` multiplied by an overflowing exponential.
+
+## Greeks, units, and calendar signs
+
+These are fixed-input spot BSM partials, not smile-adjusted total derivatives.
+Black-76's public module exposes price, bounds, and IV, not these spot Greeks.
+Let $a=e^{-qT}$, $p=\phi(d_1)$, $s=+1$ for calls and $-1$ for puts, and
+$H=(r-q)T/w-d_2/2$. At strictly positive maturity and volatility:
+
+| Risk | Analytic definition and value |
+| --- | --- |
+| Delta | $V_S=s a\Phi(s d_1)$ |
+| Gamma | $V_{SS}=a p/(S w)$ |
+| Vega | $V_\sigma=A p\sqrt{T}$ |
+| Theta | $-V_T=-A p\sigma/(2\sqrt{T})+s[qA\Phi(s d_1)-rB\Phi(s d_2)]$ |
+| Rho | $V_r=sTB\Phi(s d_2)$ |
+| Vanna | $V_{S\sigma}=-a p d_2/\sigma$ |
+| Volga (Vomma) | $V_{\sigma\sigma}=\mathrm{Vega}\,d_1d_2/\sigma$ |
+| Charm | $-\partial_T\Delta=q\Delta-a pH/T$ |
+| Speed | $\partial_S\Gamma=-\Gamma(1+d_1/w)/S$ |
+| Color | $-\partial_T\Gamma=\Gamma[q+1/(2T)+d_1H/T]$ |
+
+Vega and Rho are per absolute decimal volatility/rate; divide by 100 for a
+one-percentage-point change. Volga is per squared absolute volatility, Vanna
+per spot and absolute volatility. Theta, Charm, and Color are per calendar
+year; advancing calendar time decreases remaining $T$. Spot derivatives carry
+one additional inverse spot unit per differentiation. There is no automatic
+percent or daily conversion.
+
+For $S=K$, $r=q=0$, $d_1=w/2$ and $d_2=-w/2$:
+
+$$
+\Theta=-\frac{S\phi(w/2)\sigma}{2\sqrt T}<0,\qquad
+\mathrm{Charm}=-\frac{\phi(w/2)\sigma}{4\sqrt T}<0,\qquad
+\mathrm{Color}=\Gamma\left(\frac1{2T}+\frac{\sigma^2}{8}\right)>0.
+$$
+
+Speed and Volga are negative there, not absolute magnitudes. These are local
+analytic signs, not universal signs for arbitrary carry and moneyness. See
+[`test_call_put_higher_risk_parity_and_calendar_signs`](../tests/test_risk.py)
+and the independent calendar finite differences in
+[`test_conditioned_risk.py`](../tests/test_conditioned_risk.py).
+
+## Deterministic, expiry, and range boundaries
+
+- Spot expiry price is the binary intrinsic payoff. Delta is 1/0 for an
+  exercised/unexercised call and −1/0 for a put, with +0.5/−0.5 at equality.
+  Gamma, Vega, Theta, and Rho are zero by operational convention.
+- At positive $T$ and zero computed $w$, spot price is discounted deterministic
+  intrinsic. With exercise weight $u$ (call 0, 0.5, 1; put −1, −0.5, 0),
+  Delta is $au$, Theta is $u(qA-rB)$, and Rho is $uTB$; Gamma and Vega are zero
+  by convention, not claims about all one-sided volatility limits at the kink.
+  Equal rates use the original spot/strike ordering. Equal spot and strike with
+  distinct rates use the carry sign, not a midpoint. For unequal spot/strike
+  and unequal rates, a small log-space equality tolerance remains for the
+  deterministic exercise boundary.
+- Black-76 returns discounted forward intrinsic at zero time or zero width,
+  including at $T=0$ with $D\ne1$. $D>1$ is valid. It never constructs
+  $-\log(D)/T$; even extremely small $T$ need not cause rate-mapping overflow.
+- `d1_d2` rejects literal zero maturity or volatility. `advanced_greeks` rejects
+  nonpositive maturity/volatility, computed zero width, and unsupported numeric
+  range or nonfinite risk results. Portfolio risk therefore cannot cross expiry
+  or substitute deterministic higher derivatives.
+- Pricing rejects nonfinite inputs, nonpositive spot/forward/strike/discount,
+  negative maturity/volatility, incompatible shapes, and unsupported discount
+  exponents or discounted assets. A representable price does not imply every
+  Greek is representable. Underflowed final values can be zero; subnormal results
+  do not carry a uniform relative-error guarantee.
+
+## IV, Vega, and observable errors
+
+Spot IV uses safeguarded Newton steps inside an expanding bracket, otherwise
+bisection; Black-76 uses bisection. Both cap expansion at `max_volatility`.
+The monetary scale $M$ includes the upper bound and absolute target, with a
+smallest-subnormal floor (spot also explicitly includes the lower bound).
+Default price tolerance is $10^{-12}M$; spot additionally accepts an absolute
+`price_tolerance`, default zero. Bound comparisons allow $32\operatorname{ulp}(M)$.
+A target within the larger of price/bound tolerance of the lower bound returns
+zero IV. Upper-bound proximity requires infinite volatility, unless the
+lower-bound exit has already applied to collapsed bounds.
+
+A successful result distinguishes `lower_bound`, `price_residual`, and
+`volatility_bracket`. Residual is model minus target in the original monetary
+units, including Black-76 PV units; normalized residual divides by $M$.
+A bracket exit need not satisfy the price tolerance. `InputValidationError`,
+`NoArbitrageError`, and `ImpliedVolatilityError` distinguish invalid controls,
+out-of-bound quotes, and infinite-volatility/bracketing/convergence failures.
+
+Locally, $|\delta\sigma|\approx|\delta V|/\mathrm{Vega}$, so a small
+monetary residual is not a volatility accuracy certificate. In
+[`test_low_vega_price_tolerance_does_not_certify_volatility`](../tests/test_iv_reference.py),
+$T=0.25$, $\sigma=0.251337$, and OTM asset/strike 50/100 (reversed for puts)
+make volatilities displaced by $10^{-4}$ indistinguishable within $10^{-10}M$.
+The same file shows an ATM $T=10^{-8}$ premium below half a cent: cent rounding
+turns it into zero and the lower-bound IV result, not the original 0.73.
+Near the upper bound, loss of price distance to the bound likewise limits IV
+information; see [Jäckel §6, equation (6.18)](http://www.jaeckel.org/LetsBeRational.pdf).
+
+NumPy arithmetic and SciPy special-function reporting are separate. Public
+regressions cover NumPy `ignore`, `warn`, `raise`, underflow callbacks (`call`),
+and logging (`log`), and SciPy underflow `ignore`, `warn`, and `raise`.
+See [SciPy `errstate`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.errstate.html).
+Solve-local reuse is disabled outside its conservative domain or with nondefault
+NumPy settings/observable SciPy underflow. Direct discount-product and CDF events
+remain observable; a repair does not license suppressing unrelated Greek overflow.
+Internal limiting arithmetic suppresses selected intermediate events, so this is
+not a promise that every internal underflow produces a warning. Explicit raise
+modes may interrupt an otherwise representable valuation with `FloatingPointError`
+or `SpecialFunctionError`. Price/bracket exits need not evaluate unused Greeks.
+
+## Signed portfolios, P&L, and limits
+
+A position scales per-unit Greeks by signed contracts times the multiplier.
+`Exposure` further scales Delta/Vanna/Charm by spot, Gamma/Color by spot squared,
+and Speed by spot cubed. Thus its Delta and Gamma are currency sensitivities to
+fractional spot changes; the Gamma P&L term still needs one half. Other Greeks
+retain the units above. Gross contracts and notional use absolute quantities,
+not net contracts, premiums, or Delta. Currencies never offset.
+
+Each row resolves its own volatility source before aggregation; equal contracts
+are not merged before source calls. Exact rational products and sums of the
+resolved factors are rounded only at the requested reporting level. Integral
+inputs, including supported NumPy integer scalars, retain their integer values
+without conversion through binary64; supplied `Fraction` values remain exact.
+Floating-point inputs retain their resolved binary values.
+This preserves a unit residual in quantities $(2^{54},1,-2^{54})$, avoids phantom
+risk in $(1,2,-3)$ and integral counts $(2^{53},1,-(2^{53}+1))$, and retains fees
+when equal marks and executions cancel. Position limits use the same exact
+signed summation before rounding.
+It does not make the underlying model Greeks exact, and totals need not equal a
+naive sum of already rounded row displays. Individual nonfinite row exposures are
+rejected; an unrepresentable aggregate, including gross exposure, can be infinite.
+
+P&L uses opening fixed-vol Delta, Gamma, and Vega with realized input changes.
+Its `theta` component is diffusion-only $-\sigma^2S^2\Gamma\,dt/2$ times
+signed units; `carry` contains the rest of opening calendar Theta plus supplied
+signed carry cash. Trades are end-marked value plus signed execution cash and
+fees. Total is final minus initial value plus execution and carry cash. Products,
+netting, and the explicit residual are formed before final rounding; separately
+rounded displayed fields need not reconcile bit for bit. The residual includes
+rate changes, higher orders, interactions, and approximation error, not alpha.
+
+Position limits apply absolute net contracts per exact contract; notional limits
+are gross. Delta/Gamma/Vega limits apply absolute net currency exposures. Equality
+is within limit. Small signed residuals must remain actionable even after large
+offsets; [`test_risk_netting.py`](../tests/test_risk_netting.py) covers permutations,
+all reporting groups, currency separation, scenario source calls, executions,
+P&L components, and overflowing partial sums against Decimal arithmetic.
+
+## Public error budgets and reproduction
+
+These are assertions visible in the public tests, not newly measured maxima or
+an all-domain precision certification. References convert binary inputs exactly.
+For a reference $y$, `ulp(float(y))` budgets final binary rounding, including
+subnormal results; it is not an absolute unit-sized floor.
+
+| Public test | Example coverage and asserted budget |
+| --- | --- |
+| [`test_black_geometry.py`](../tests/test_black_geometry.py), `test_prices_match_independent_decimal_geometry` | Spot/forward calls and puts at scales $e^{\pm512}$, tails, and adjacent widths at 0.02; independent 110-digit normal integrals/asymptotics. Absolute error $\le10^{-10}\lvert y\rvert+8\operatorname{ulp}(\mathrm{float}(y))$. |
+| [`test_conditioned_risk.py`](../tests/test_conditioned_risk.py) | Adjacent spots around 256, $T=2^{-32}$, $\sigma=2^{-37}/6$, density distances near ±6/±12; equal carry, ordinary markets, and $\sigma=10^{-180}$. Prices, standardized terms, all first/higher Greeks: $10^{-10}$ times reference scale plus 8 ULPs. Higher references use independently refined eighth-order finite differences of high-precision first partials, with calendar minus signs. |
+| Same conditioned-risk tests, Theta | Scale is $\max(\lvert\Theta\rvert,\lvert\Theta_{\rm diffusion}\rvert+\lvert rV\rvert+\lvert(q-r)A\Phi(sd_1)\rvert)$, not two large cancelling carry legs. At equal carry and tiny width, this prevents a large monetary floor from hiding lost Theta. |
+| [`test_risk_netting.py`](../tests/test_risk_netting.py), `test_higher_risk_zero_neighbors_keep_their_summand_scale` | Adjacent spots around Speed/Charm zeros: $5\cdot10^{-11}\lvert y\rvert+64\epsilon L+8\operatorname{ulp}(\mathrm{float}(y))$, where $L$ is the sum of absolute analytic summands and $\epsilon=2^{-52}$. Relative error alone is inappropriate at a cancellation zero. |
+| [`test_tail_scaling.py`](../tests/test_tail_scaling.py), `test_scaled_normal_tails_reach_all_first_order_consumers` | Normal distances 37.8, 40, 43.75 with large asset or discount scales; price and all first Greeks against independent Decimal continued fractions, relative tolerance $2\cdot10^{-11}$ and absolute tolerance $8\operatorname{ulp}(0)$. |
+| [`test_iv_reference.py`](../tests/test_iv_reference.py), `test_independent_call_put_iv_and_arbitrage` | Independent 70-digit prices across monetary scales and negative carry; repricing budget $(10^{-13}+3\cdot10^{-14})$ times the reference upper bound, and fixture-specific absolute IV tolerance $2\cdot10^{-9}$. |
+
+From the repository root, a focused ordinary-domain example is:
+
+```bash
+uv run pytest -q tests/test_conditioned_risk.py -k regular-calendar-signs
+uv run pytest -q tests/test_black_geometry.py -k prices_match_independent_decimal_geometry
+uv run pytest -q tests/test_risk_netting.py -k higher_risk_zero_neighbors
+uv run pytest -q tests/test_iv_reference.py -k low_vega
+```
+
+The referenced files retain the full fixture matrices and budgets. Agreement of
+scalar/broadcast prices or IV round trips is useful consistency evidence, but
+not a substitute for these independent references. Finite differences themselves
+need a step and precision budget; they do not certify behavior at expiry or a kink.
+
+## Benchmark provenance
+
+[`BENCHMARKS.md`](../BENCHMARKS.md) records historical workload-specific results.
+The 10,000-call comparison includes validation in both scalar and broadcast paths;
+its reported CPython 3.13.5/NumPy 2.5.1 timings measure amortized call overhead,
+not all-input throughput. The scalar-IV and hedge-preparation tables identify an
+Intel i5-7360U, Python 3.13.5, NumPy 2.5.1, SciPy 1.18.0, one math thread, and
+comparison revisions. Those results do not certify the latency of subsequent
+conditioning or exact signed-aggregation changes.
+
+Public drivers, from the repository root:
+
+```bash
+uv run --group benchmark pytest benchmarks/test_pricing_benchmarks.py --benchmark-only
+PYTHONPATH=src uv run python benchmarks/iv.py
+PYTHONPATH=src uv run python benchmarks/hedge_grid.py
+```
+
+`iv.py` uses synthetic in-memory inputs, one warmup, and five timed samples,
+excluding setup and result checks. Its quote report includes an invalid ask and
+sparse-fit refusal, not a successful full calibration. `hedge_grid.py` uses one
+untimed reference, three wall samples, and a separate traced-allocation run;
+its default sample count differs from the historical comparison protocol.
+Traced allocations are not RSS, and a prepared-policy control is not an
+end-to-end hedging speedup. Compare like workloads, settings, dependencies, and
+warmup/sample protocols with the same driver; retain correctness checks before
+interpreting timing. No cross-machine precision, speedup, or latency guarantee
+follows from these benchmarks.

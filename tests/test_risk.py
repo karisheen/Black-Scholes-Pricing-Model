@@ -1,7 +1,8 @@
 """Economic units, analytic derivatives, scenario repricing and reconciled P&L."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, localcontext
 from math import log
 
 import pytest
@@ -196,9 +197,36 @@ def test_signed_multiplied_currency_safe_group_aggregation() -> None:
     assert row.exposure.vanna == pytest.approx(300 * 100 * row.greeks.vanna)
     assert row.exposure.speed == pytest.approx(300 * 100**3 * row.greeks.speed)
     assert row.exposure.color == pytest.approx(300 * 100**2 * row.greeks.color)
-    assert report.totals["USD"] == (
-        report.by_underlying[USD] + report.by_underlying[OTHER]
-    )
+    # The currency total rounds the underlying positions once, not the already
+    # rounded subgroup reports. Decimal is independent of the aggregation code.
+    with localcontext() as context:
+        context.prec = 200
+        powers = {
+            "delta": 1,
+            "gamma": 2,
+            "vanna": 1,
+            "charm": 1,
+            "speed": 3,
+            "color": 2,
+        }
+        for field in fields(Exposure):
+            if field.name.startswith("gross_"):
+                continue
+            greek_name = "price" if field.name == "value" else field.name
+            expected = sum(
+                (
+                    quantity
+                    * Decimal.from_float(float(net.position.contract.multiplier))
+                    * Decimal.from_float(float(net.spot)) ** powers.get(field.name, 0)
+                    * Decimal.from_float(getattr(net.greeks, greek_name))
+                    for net, quantity in (
+                        (report.positions[0], Decimal(2)),
+                        (report.positions[2], Decimal(-4)),
+                    )
+                ),
+                Decimal(0),
+            )
+            assert getattr(report.totals["USD"], field.name) == float(expected)
     assert report.totals["USD"].gross_notional == 4 * 100 * 100 + 4 * 10 * 120
     assert report.totals["USD"].gross_contracts == 8
     with pytest.raises(TypeError):
