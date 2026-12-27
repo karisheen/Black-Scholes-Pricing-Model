@@ -172,9 +172,10 @@ def test_scipy_underflow_diagnostics_match_separate_calls(kind, mode):
 
 @pytest.mark.parametrize("shape", [(), (1,)])
 def test_scipy_warning_observer_revalidates_mutated_spot(shape):
-    def observe(function):
+    def observe(function=None):
         args = [np.full(shape, value) for value in (100.0, 100.0, 1.0, 0.2, 0.001, 0.0)]
         diagnostics = []
+        price_warned = False
 
         def observer(message, category, filename, lineno, file=None, line=None):
             diagnostics.append((category, str(message)))
@@ -188,18 +189,91 @@ def test_scipy_warning_observer_revalidates_mutated_spot(shape):
         ):
             warnings.simplefilter("always")
             warnings.showwarning = observer
-            with pytest.raises(
-                InputValidationError, match=r"^spot must be strictly positive$"
-            ) as caught:
-                function("call", *args)
+            try:
+                if function is None:
+                    premium = price("call", *args)
+                    price_warned = any(
+                        issubclass(category, special.SpecialFunctionWarning)
+                        for category, _ in diagnostics
+                    )
+                    if price_warned:
+                        assert np.all(args[0] == -1.0)
+                    result = Valuation(premium, greeks("call", *args))
+                else:
+                    result = function("call", *args)
+                outcome = _valuation_bits(result)
+            except InputValidationError as error:
+                outcome = (
+                    type(error),
+                    str(error),
+                    type(error.__cause__),
+                    str(error.__cause__),
+                )
         assert any(
             issubclass(category, special.SpecialFunctionWarning)
             for category, _ in diagnostics
         )
         assert np.all(args[0] == -1.0)
-        return type(caught.value), str(caught.value), diagnostics
+        return (outcome, diagnostics, _bits(args[0])), price_warned
 
-    assert observe(value_and_greeks) == observe(_separate)
+    expected, price_warned = observe()
+    actual, _ = observe(value_and_greeks)
+    assert actual == expected
+    # Older SciPy may first warn in greeks, after its input validation.
+    if price_warned:
+        assert expected[0] == (
+            InputValidationError,
+            "spot must be strictly positive",
+            type(None),
+            "None",
+        )
+
+
+@pytest.mark.parametrize("shape", [(), (1,)])
+def test_numpy_underflow_callback_revalidates_mutated_spot(shape):
+    def observe(function=None):
+        args = [
+            np.full(shape, value) for value in (100.0, 100.0, 1e-20, 1e-300, 0.2, 0.0)
+        ]
+        diagnostics = []
+
+        def observer(error, flag):
+            diagnostics.append((error, flag))
+            args[0][...] = -1.0
+
+        previous = np.geterrcall()
+        np.seterrcall(observer)
+        try:
+            with (
+                np.errstate(divide="warn", over="warn", under="call", invalid="warn"),
+                special.errstate(all="ignore", memory="raise"),
+            ):
+                if function is None:
+                    price("call", *args)
+                    assert any(error == "underflow" for error, _ in diagnostics)
+                    assert np.all(args[0] == -1.0)
+                with pytest.raises(
+                    InputValidationError, match=r"^spot must be strictly positive$"
+                ) as caught:
+                    if function is None:
+                        greeks("call", *args)
+                    else:
+                        function("call", *args)
+        finally:
+            np.seterrcall(previous)
+        assert any(error == "underflow" for error, _ in diagnostics)
+        assert np.all(args[0] == -1.0)
+        return (
+            type(caught.value),
+            str(caught.value),
+            type(caught.value.__cause__),
+            str(caught.value.__cause__),
+            diagnostics,
+            _bits(args[0]),
+        )
+
+    expected = observe()
+    assert observe(value_and_greeks) == expected
 
 
 @pytest.mark.parametrize("kind", ["call", "put"])
