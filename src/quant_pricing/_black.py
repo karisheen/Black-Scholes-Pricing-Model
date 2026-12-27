@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
-from typing import TypeAlias, overload
+from fractions import Fraction
+from typing import Any, TypeAlias, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,7 +16,24 @@ _Float: TypeAlias = FloatArray | np.float64
 _SQRT_HALF_PI = np.sqrt(np.pi / 2.0)
 _SQRT_TWO = np.sqrt(2.0)
 _INV_SQRT_TWO_PI = 1.0 / np.sqrt(2.0 * np.pi)
-_FLOAT_TINY = np.finfo(np.float64).tiny
+_FLOAT_INFO = np.finfo(np.float64)
+_FLOAT_TINY = _FLOAT_INFO.tiny
+_EXTENDED_INFO = np.finfo(np.longdouble)
+_EXTENDED_BITS = _EXTENDED_INFO.nmant + 1
+# Original binary64 ratios and carry products must fit without range loss.
+# max / minsub approaches 2**2098, beyond the carry-product bound 2**2049.
+_HAS_EXTENDED = (
+    _EXTENDED_BITS >= 64
+    and _EXTENDED_INFO.maxexp
+    >= _FLOAT_INFO.maxexp - (_FLOAT_INFO.minexp - _FLOAT_INFO.nmant)
+    and _EXTENDED_INFO.minexp - _EXTENDED_INFO.nmant
+    <= 2 * (_FLOAT_INFO.minexp - _FLOAT_INFO.nmant)
+)
+# For f = abs(log-ratio + carry) / max(abs(log-ratio), abs(carry)),
+# the operand-error estimate 4 * 2**(-p) / f targets relative x error 2**-50.
+_BINARY64_CUTOFF = 0.5
+# Keep the former f <= 1e-4 repair fully Decimal even on wider platforms.
+_EXTENDED_CUTOFF = max(2.0 ** (52 - _EXTENDED_BITS), 2e-4)
 _DEFAULT_NUMPY_ERRORS = {
     "divide": "warn",
     "over": "warn",
@@ -26,6 +44,156 @@ _DEFAULT_NUMPY_ERRORS = {
 
 def _finish(value: FloatArray, like: _Float) -> _Float:
     return value if isinstance(like, np.ndarray) else np.float64(value.item())
+
+
+def precise_standardized(
+    spot: float,
+    strike: float,
+    time: float,
+    rate: float,
+    volatility: float,
+    dividend_yield: float,
+) -> tuple[float, float]:
+    """Recover near-root or tiny-width geometry from finite original inputs."""
+    # Combine the original dyadics exactly before rounding: drift and variance
+    # can cancel while a dividend survives far below either term's precision.
+    carry = Fraction.from_float(rate) - Fraction.from_float(dividend_yield)
+    half_variance = Fraction.from_float(volatility) ** 2 / 2
+    exact_expiry = Fraction.from_float(time)
+    upper_drift = (carry + half_variance) * exact_expiry
+    lower_drift = (carry - half_variance) * exact_expiry
+    with localcontext(
+        Context(
+            prec=100,
+            rounding=ROUND_HALF_EVEN,
+            Emin=-999999,
+            Emax=999999,
+            capitals=1,
+            clamp=0,
+            flags=[],
+            traps=[],
+        )
+    ):
+        asset = Decimal.from_float(float(spot))
+        exercise = Decimal.from_float(float(strike))
+        expiry = Decimal.from_float(float(time))
+        sigma = Decimal.from_float(float(volatility))
+        money = (asset / exercise).ln()
+        width = sigma * expiry.sqrt()
+        upper = money + (
+            Decimal(upper_drift.numerator) / Decimal(upper_drift.denominator)
+        )
+        lower = money + (
+            Decimal(lower_drift.numerator) / Decimal(lower_drift.denominator)
+        )
+        return float(upper / width), float(lower / width)
+
+
+def _decimal_log_forward(
+    a: FloatArray,
+    k: FloatArray,
+    expiry: FloatArray,
+    r: FloatArray,
+    q: FloatArray,
+    residual: NDArray[np.floating[Any]],
+    scale: NDArray[np.floating[Any]],
+) -> FloatArray:
+    """Recompute selected lanes from exact binary inputs in an isolated context."""
+    result = np.empty_like(a)
+    # Division before ln can introduce absolute error even for ratios near one;
+    # subtracting exact rate inputs and multiplying adds error on the carry scale.
+    # Relative to max(1, abs(log-ratio), abs(carry)), cancellation bounded by
+    # 2**40 loses about 12 decimal digits. Decimal128's 34 digits retain about 22,
+    # comfortably beyond the 2**-50 relative-x target, including rounding errors.
+    # Severe or unknown residuals retain 100 digits; estimates only choose work
+    # precision, and every intermediate below still uses the original inputs.
+    moderate = np.isfinite(residual) & (
+        np.abs(residual) > 2.0**-40 * np.maximum(1.0, scale)
+    )
+    with localcontext(
+        Context(
+            prec=100,
+            rounding=ROUND_HALF_EVEN,
+            Emin=-999999,
+            Emax=999999,
+            capitals=1,
+            clamp=0,
+            flags=[],
+            traps=[],
+        )
+    ) as context:
+        for index in range(a.size):
+            context.prec = 34 if moderate[index] else 100
+            da = Decimal.from_float(float(a[index]))
+            dk = Decimal.from_float(float(k[index]))
+            dt = Decimal.from_float(float(expiry[index]))
+            dr = Decimal.from_float(float(r[index]))
+            dq = Decimal.from_float(float(q[index]))
+            result[index] = float((da / dk).ln() + (dr - dq) * dt)
+    return result
+
+
+def _refine_log_forward(
+    a: FloatArray,
+    k: FloatArray,
+    expiry: FloatArray,
+    r: FloatArray,
+    q: FloatArray,
+    coarse: FloatArray,
+    scale: FloatArray,
+) -> FloatArray:
+    """Refine only opposing-carry lanes, independently of volatility and shape."""
+    with np.errstate(over="ignore", under="ignore"):
+        fraction = np.abs(coarse) / scale
+        if _HAS_EXTENDED:
+            wa = a.astype(np.longdouble)
+            wk = k.astype(np.longdouble)
+            ratio = wa / wk
+            close = (ratio >= 0.5) & (ratio <= 2.0)
+            money = np.empty_like(wa)
+            if np.any(close):
+                # Sterbenz subtraction preserves the original close difference.
+                money[close] = np.log1p((wa[close] - wk[close]) / wk[close])
+            far = ~close
+            if np.any(far):
+                money[far] = np.log(ratio[far])
+            carry = (r.astype(np.longdouble) - q.astype(np.longdouble)) * (
+                expiry.astype(np.longdouble)
+            )
+            fine = money + carry
+            wide_scale = np.maximum(np.abs(money), np.abs(carry))
+            wide_fraction = np.abs(fine) / wide_scale
+            decimal = wide_fraction <= _EXTENDED_CUTOFF
+            if np.any(decimal):
+                selected = slice(None) if np.all(decimal) else decimal
+                exact = _decimal_log_forward(
+                    a[selected],
+                    k[selected],
+                    expiry[selected],
+                    r[selected],
+                    q[selected],
+                    fine[selected],
+                    wide_scale[selected],
+                )
+                decimal_fraction = wide_fraction[selected]
+                overlap = decimal_fraction > 0.5 * _EXTENDED_CUTOFF
+                if np.any(overlap):
+                    exact = exact.astype(np.longdouble)
+                    weight = 2.0 * decimal_fraction[overlap] / _EXTENDED_CUTOFF - 1.0
+                    exact[overlap] += weight * (
+                        fine[selected][overlap] - exact[overlap]
+                    )
+                fine[selected] = exact
+        else:
+            fine = _decimal_log_forward(a, k, expiry, r, q, coarse, scale)
+        # Across [cutoff/2, cutoff], coarse influence rises continuously from
+        # zero to one and never exceeds f/cutoff. Below it use only the finer
+        # result, including at exact cancellation; no rounded operands are reused.
+        overlap = fraction > 0.5 * _BINARY64_CUTOFF
+        if np.any(overlap):
+            weight = 2.0 * fraction[overlap] / _BINARY64_CUTOFF - 1.0
+            fine[overlap] += weight * (coarse[overlap] - fine[overlap])
+        return np.asarray(fine, dtype=np.float64)
 
 
 @overload
@@ -64,8 +232,9 @@ def log_forward(
     """Return log(asset / strike) + (rate - dividend_yield) * time.
 
     Close ratios retain the exact subtraction of adjacent binary inputs.
-    Decimal is restricted to opposing carry and log-ratio cancellation;
-    ordinary at-the-money and equal-carry arrays stay in binary arithmetic.
+    Opposing carry cancellation uses extended arithmetic, then isolated Decimal
+    for severe cancellation or when extended arithmetic lacks precision/range.
+    Ordinary at-the-money and equal-carry arrays stay in binary64 arithmetic.
     """
     if (
         (
@@ -108,17 +277,23 @@ def log_forward(
             opposing_scalar = (scalar_money < 0.0 < scalar_carry) or (
                 scalar_carry < 0.0 < scalar_money
             )
-            if not (
-                opposing_scalar
-                and abs(scalar_result)
-                <= 1e-4 * max(abs(scalar_money), abs(scalar_carry))
-            ):
-                return (
-                    np.asarray(scalar_result)
-                    if isinstance(asset, np.ndarray)
-                    else np.float64(scalar_result)
-                )
-            # Opposing carry cancellation still uses the Decimal repair below.
+            if opposing_scalar:
+                scalar_scale = max(abs(scalar_money), abs(scalar_carry))
+                if abs(scalar_result) <= _BINARY64_CUTOFF * scalar_scale:
+                    scalar_result = _refine_log_forward(
+                        np.asarray([scalar_asset]),
+                        np.asarray([scalar_strike]),
+                        np.asarray([scalar_time]),
+                        np.asarray([scalar_rate]),
+                        np.asarray([scalar_yield]),
+                        np.asarray([scalar_result]),
+                        np.asarray([scalar_scale]),
+                    )[0]
+            return (
+                np.asarray(scalar_result)
+                if isinstance(asset, np.ndarray)
+                else np.float64(scalar_result)
+            )
     a, k, expiry, r, q = np.broadcast_arrays(asset, strike, time, rate, dividend_yield)
     if report_underflow and np.geterr()["under"] != "ignore":
         # Standardized spot terms historically exposed both discount-product
@@ -149,31 +324,22 @@ def log_forward(
     with np.errstate(over="ignore", under="ignore"):
         result = np.asarray(money + carry)
         opposing = ((money < 0.0) & (carry > 0.0)) | ((money > 0.0) & (carry < 0.0))
-        repair = opposing & (
-            np.abs(result) <= 1e-4 * np.maximum(np.abs(money), np.abs(carry))
+        scale = np.maximum(np.abs(money), np.abs(carry))
+        repair = (
+            opposing
+            & np.isfinite(result)
+            & (np.abs(result) <= _BINARY64_CUTOFF * scale)
         )
     if np.any(repair):
-        # The caller's Decimal precision, traps and exponent limits must not
-        # affect a binary64 pricing operation.
-        with localcontext(
-            Context(
-                prec=100,
-                rounding=ROUND_HALF_EVEN,
-                Emin=-999999,
-                Emax=999999,
-                capitals=1,
-                clamp=0,
-                flags=[],
-                traps=[],
-            )
-        ):
-            for index in np.flatnonzero(repair):
-                da = Decimal.from_float(float(a.flat[index]))
-                dk = Decimal.from_float(float(k.flat[index]))
-                dt = Decimal.from_float(float(expiry.flat[index]))
-                dr = Decimal.from_float(float(r.flat[index]))
-                dq = Decimal.from_float(float(q.flat[index]))
-                result.flat[index] = float((da / dk).ln() + (dr - dq) * dt)
+        result[repair] = _refine_log_forward(
+            a[repair],
+            k[repair],
+            expiry[repair],
+            r[repair],
+            q[repair],
+            result[repair],
+            scale[repair],
+        )
     return _finish(result, asset)
 
 

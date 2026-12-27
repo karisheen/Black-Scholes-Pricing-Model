@@ -23,7 +23,7 @@ from typing import Protocol, TypeAlias
 
 import numpy as np
 
-from quant_pricing._black import log_forward
+from quant_pricing._black import log_forward, precise_standardized
 from quant_pricing.black_scholes import OptionType, value_and_greeks
 from quant_pricing.conventions import utc_timestamp, year_fraction
 from quant_pricing.exceptions import InputValidationError
@@ -153,6 +153,14 @@ def advanced_greeks(
         )
         d1 = x / width + 0.5 * width
         d2 = x / width - 0.5 * width
+        if isfinite(width) and (
+            min(abs(d1), abs(d2)) <= width * 2.0**-12
+            or width < 2.0**-1022
+            or (spot == strike and rate != dividend_yield and abs(x) < 2.0**-1022)
+        ):
+            d1, d2 = precise_standardized(
+                spot, strike, time_to_expiry, rate, volatility, dividend_yield
+            )
         log_density = (
             -dividend_yield * time_to_expiry - 0.5 * d1 * d1 - 0.5 * log(2.0 * pi)
         )
@@ -164,12 +172,18 @@ def advanced_greeks(
         else:
             density = _scaled_density(log_density)
             # This is T*d1_time, without subtracting the volatility drift twice.
-            time_factor = fsum(
-                (
-                    (rate - dividend_yield) * time_to_expiry / width,
-                    -0.5 * d2,
+            if spot == strike:
+                # With log(S/K) = 0, (r-q)*T/width - d2/2 = d1/2.
+                # Reuse precise d1 to retain residuals lost by rounded carry.
+                time_factor = 0.5 * d1
+            else:
+                carry_rate = rate - dividend_yield
+                carry = (
+                    carry_rate * time_to_expiry
+                    if isfinite(carry_rate)
+                    else rate * time_to_expiry - dividend_yield * time_to_expiry
                 )
-            )
+                time_factor = fsum((carry / width, -0.5 * d2))
             vanna = _density_product(density, -d2, denominators=(volatility,))
             volga = _density_product(
                 density,

@@ -18,9 +18,9 @@ infinite-volatility limit, not a finite IV quote.
 
 - Close ratios use `log1p` on the original asset/strike difference, not the
   difference of rounded asset logs. Opposing log-ratio and carry cancellation
-  receives a local high-precision repair using the exact binary inputs,
-  isolated from the caller's Decimal context. Equal and adjacent rates must
-  not erase narrow forward distance or turn a nonzero density into an ATM one.
+  receives a width-independent precision repair described below. Equal and
+  adjacent rates must not erase narrow forward distance or turn a nonzero
+  density into an ATM one.
 - Prices use discounted intrinsic plus normalized OTM time value. With
   $m=|x|/w$ and $t=w/2$, well-separated tails use a Mills-ratio
   continued-fraction divided difference with 48 iterations, independent of
@@ -43,12 +43,52 @@ infinite-volatility limit, not a finite IV quote.
   a rounded CDF from one. Theta preserves a small discounted carry leg in deep
   ITM cases and conditions close opposing carry legs separately. Higher risks
   retain polynomial factors before a tiny density is rounded away.
+- At equal original asset and strike, tiny carry and positive subnormal widths
+  are scaled before multiplication, transferring an offset into the monetary
+  log scale. Thus underflowed $(r-q)T$ or a coarsely rounded width need not erase
+  a representable spot premium or deterministic intrinsic. Black-76 similarly
+  rescales positive subnormal ATM widths while retaining the supplied $D$.
+  A computed zero width stays deterministic: scaling never revives its
+  positive-volatility premium.
+
+### Carry precision and drift roots
+
+For opposing $a=\log(S/K)$ and $c=(r-q)T$, define
+$f=|a+c|/\max(|a|,|c|)$. The observed engineering model $4u/f$, with
+$u=2^{-p}$ for $p$ significand bits, targets estimated relative forward-distance
+error $2^{-50}$. It is not a rigorous bound: ratio conditioning, logarithm/libm
+accuracy, and rounding affect the operand errors. Selection is independent of
+volatility and other broadcast lanes, not an allowance proportional to $1/w$.
+
+Binary64 uses cutoff $f=0.5$. Below it, original inputs are recomputed with
+extended logarithms only when `longdouble` supplies at least 64 significand
+bits and enough exponent range for binary64 input ratios and carry products;
+otherwise they go directly to Decimal. The extended-to-Decimal cutoff is
+$\max(2^{52-p},2\cdot10^{-4})$. At each cutoff $b$, an overlap
+$b/2<f<b$ blends finer and coarser results with coarse weight $2f/b-1$;
+at or below $b/2$ only the finer result remains. This preserves the former
+$f\le10^{-4}$ fully Decimal region and avoids abrupt precision handoffs.
+
+Decimal recomputes from exact binary inputs, not rounded logs or carry.
+A residual exceeding $2^{-40}\max(1,|a|,|c|)$ selects 34 digits; severe or
+unknown residuals use 100. This guard accounts for ratio/log conditioning as
+well as carry cancellation. Precision, rounding, exponent limits, traps, and
+flags are isolated from the caller's Decimal context.
+
+A separately ill-conditioned subtraction occurs near $d_1=0$ or $d_2=0$,
+even after $x$ is accurate. Selected near-root and tiny-width cases recompute
+both terms from the original inputs: the dyadic drift
+$(r-q\pm\sigma^2/2)T$ is combined exactly before a 100-digit log-ratio and
+width calculation. This retains a subnormal dividend surviving an exact drift
+cancellation, including its sign in Vanna and Volga. At $S=K$, higher risks use
+$H=d_1/2$ rather than cancelling drift again in Charm and Color. These are
+local repairs, not arbitrary-precision public outputs or an all-domain guarantee.
 
 ### Optimized scalar evaluation
 
 The scalar paths remove broadcast masks, temporary arrays, and repeated setup,
 not the conditioning above. Eligible scalar forward distances still use `log1p`
-for close ratios; opposing carry cancellation falls back to the Decimal repair.
+for close ratios; opposing carry cancellation uses the same precision ladder.
 Eligible scalar prices retain the degree-17 expansion, 48-step continued
 fraction, overlap blends, and operation order of the normalized array formulas.
 Extreme scales, zero widths, and the direct-upper-bound transition retain the
@@ -188,10 +228,18 @@ and logging (`log`), and SciPy underflow `ignore`, `warn`, and `raise`.
 See [SciPy `errstate`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.errstate.html).
 Solve-local reuse is disabled outside its conservative domain or with nondefault
 NumPy settings/observable SciPy underflow. Direct discount-product and CDF events
-remain observable; a repair does not license suppressing unrelated Greek overflow.
-Internal limiting arithmetic suppresses selected intermediate events, so this is
-not a promise that every internal underflow produces a warning. Explicit raise
-modes may interrupt an otherwise representable valuation with `FloatingPointError`
+remain observable. Theta can recover a finite carry leg after the direct
+rate-times-discounted-asset product has reported overflow, but only when an
+interior CDF probability rescales it. Saturated infinities and `inf * 0`
+diagnostics remain; this does not suppress unrelated Greek overflow.
+
+`d1_d2` reports the rate/time and yield/time underflows before constructing
+its width. Its callback regression mutates the volatility array during that
+reporting and requires the subsequent terms to use the changed value; it
+observes four underflow callbacks for that fixture, not a universal event count.
+Internal limiting arithmetic suppresses selected intermediate events, so not
+every underflow emits a warning. Explicit raise modes can interrupt before a
+repair, even for an otherwise representable result, with `FloatingPointError`
 or `SpecialFunctionError`. Price/bracket exits need not evaluate unused Greeks.
 
 ## Signed portfolios, P&L, and limits
@@ -257,15 +305,27 @@ subnormal results; it is not an absolute unit-sized floor.
 | Public test | Example coverage and asserted budget |
 | --- | --- |
 | [`test_black_geometry.py`](../tests/test_black_geometry.py), `test_prices_match_independent_decimal_geometry` | Spot/forward calls and puts at scales $e^{\pm512}$, tails, and adjacent widths at 0.02; independent 110-digit normal integrals/asymptotics. Absolute error $\le10^{-10}\lvert y\rvert+8\operatorname{ulp}(\mathrm{float}(y))$. |
-| [`test_conditioned_risk.py`](../tests/test_conditioned_risk.py) | Adjacent spots around 256, $T=2^{-32}$, $\sigma=2^{-37}/6$, density distances near ±6/±12; equal carry, ordinary markets, and $\sigma=10^{-180}$. Prices, standardized terms, all first/higher Greeks: $10^{-10}$ times reference scale plus 8 ULPs. Higher references use independently refined eighth-order finite differences of high-precision first partials, with calendar minus signs. |
+| [`test_carry_geometry.py`](../tests/test_carry_geometry.py) | Exact-input tail prices, seeded carry cancellation, adjacent rates across precision handoffs at monetary scales $2^{-700},1,2^{700}$, scalar/true-broadcast isolation, native and forced-portable precision, and hostile Decimal contexts. Price error $\le2\cdot10^{-11}\lvert y\rvert+8\operatorname{ulp}(\mathrm{float}(y))$; standardized terms use $2^{-50}\lvert y\rvert+2\operatorname{ulp}(\mathrm{float}(y))$. Adjacent-price increments allow $2\cdot10^{-11}\lvert y_{\rm next}\rvert+16\operatorname{ulp}(V_{\rm next})$. |
+| Same carry-geometry tests, boundary and root cases | Independent small-width limits cover subnormal carry/width, computed-zero and expiry lanes, deeply underflowed deterministic carry, and direct Black-76 $D=1.25$. Adjacent-volatility drift roots and exact dyadic roots check signs and nonzero Vanna/Volga/Charm with the strict price-sized budget, not a summand-scale floor. Discounted parity and adjacent-rate put monotonicity provide separate economic controls. |
+| [`test_conditioned_risk.py`](../tests/test_conditioned_risk.py) | Adjacent spots around 256, $T=2^{-32}$, $\sigma=2^{-37}/6$, density distances near ±6/±12; equal/opposing carry, ordinary markets, and $\sigma=10^{-180}$. Prices now use $2\cdot10^{-11}\lvert y\rvert+8\operatorname{ulp}(\mathrm{float}(y))$; standardized terms and first/higher Greeks retain $10^{-10}$ times reference scale plus 8 ULPs. Higher references use independently refined eighth-order finite differences of high-precision first partials, with calendar minus signs. |
 | Same conditioned-risk tests, Theta | Scale is $\max(\lvert\Theta\rvert,\lvert\Theta_{\rm diffusion}\rvert+\lvert rV\rvert+\lvert(q-r)A\Phi(sd_1)\rvert)$, not two large cancelling carry legs. At equal carry and tiny width, this prevents a large monetary floor from hiding lost Theta. |
 | [`test_risk_netting.py`](../tests/test_risk_netting.py), `test_higher_risk_zero_neighbors_keep_their_summand_scale` | Adjacent spots around Speed/Charm zeros: $5\cdot10^{-11}\lvert y\rvert+64\epsilon L+8\operatorname{ulp}(\mathrm{float}(y))$, where $L$ is the sum of absolute analytic summands and $\epsilon=2^{-52}$. Relative error alone is inappropriate at a cancellation zero. |
 | [`test_tail_scaling.py`](../tests/test_tail_scaling.py), `test_scaled_normal_tails_reach_all_first_order_consumers` | Normal distances 37.8, 40, 43.75 with large asset or discount scales; price and all first Greeks against independent Decimal continued fractions, relative tolerance $2\cdot10^{-11}$ and absolute tolerance $8\operatorname{ulp}(0)$. |
 | [`test_iv_reference.py`](../tests/test_iv_reference.py), `test_independent_call_put_iv_and_arbitrage` | Independent 70-digit prices across monetary scales and negative carry; repricing budget $(10^{-13}+3\cdot10^{-14})$ times the reference upper bound, and fixture-specific absolute IV tolerance $2\cdot10^{-9}$. |
 
-From the repository root, a focused ordinary-domain example is:
+The strict price budget has no unit-sized absolute floor, inverse-width
+allowance, or Greek summand-scale relaxation; an exact zero reference requires
+zero when no nonzero scale is supplied. The independent Decimal oracle starts
+at 110 digits (460 for extremely small volatility), then increases precision
+for bounded tail distances to cover both alternating normal-integral
+cancellation and the small complementary tail. Geometry is recomputed at that
+precision. These reference digits are distinct from the production 34/100-digit
+repair policy.
+
+From the repository root, focused reproductions are:
 
 ```bash
+uv run pytest -q tests/test_carry_geometry.py
 uv run pytest -q tests/test_conditioned_risk.py -k regular-calendar-signs
 uv run pytest -q tests/test_black_geometry.py -k prices_match_independent_decimal_geometry
 uv run pytest -q tests/test_risk_netting.py -k higher_risk_zero_neighbors
@@ -280,28 +340,30 @@ need a step and precision budget; they do not certify behavior at expiry or a ki
 ## Benchmark provenance
 
 [`BENCHMARKS.md`](../BENCHMARKS.md#corrected-reference-scenario-comparison)
-compares the merged corrected reference
-`20acaace90e75614e5c7218f1a95969cf437b49a` with the optimized checkout using
-[`benchmarks/scenarios.py`](../benchmarks/scenarios.py). Its synthetic signed
-portfolios cover 48 positions over three scenarios, 96 distinct contracts over
-two shocks, and a three-position control. Complete ordered input/output proofs
-matched exactly, including float values, currency groups, and scalar Greeks;
-stateful-source, validation, netting, deep-wing, and immutability checks are
-outside timing. This is not a new independent mathematical error budget.
+records a historical comparison of corrected reference
+`20acaace90e75614e5c7218f1a95969cf437b49a` with the optimized checkout identified
+there, using [`benchmarks/scenarios.py`](../benchmarks/scenarios.py). Its synthetic
+signed portfolios covered 48 positions over three scenarios, 96 distinct
+contracts over two shocks, and a three-position control. Complete ordered
+input/output proofs matched exactly for those revisions, including float
+values, currency groups, and scalar Greeks; stateful-source, validation,
+netting, deep-wing, and immutability checks were outside timing. These results
+predate the carry-precision and drift-root repairs above: they establish neither
+current-version equality/performance nor an independent mathematical error budget.
 
 The calibrated comparison used an Intel i5-7360U, Python 3.13.5, NumPy 2.5.1,
-SciPy 1.18.0, one math thread, and enabled GC. Two ABBA blocks give four fresh
-processes per side. Each workload's first invocation is recorded separately,
-then five warm calls per process supply 20 pooled samples per side. Wall p50/p95
-use nearest rank; CPU uses the pooled sample median. No host swapout-counter
+SciPy 1.18.0, one math thread, and enabled GC. Two ABBA blocks gave four fresh
+processes per side. Each workload's first invocation was recorded separately,
+then five warm calls per process supplied 20 pooled samples per side. Wall p50/p95
+used nearest rank; CPU used the pooled sample median. No host swapout-counter
 change was recorded across those intervals. Small, process-clustered samples,
 scheduling, thermal state, hardware, and dependencies limit interpretation;
 p99 from 20 samples is the maximum, not a reliable tail-latency estimate.
 
-Use the same absolute path to the optimized checkout's public driver from
+For a new comparison, use the same absolute path to the public driver from
 each checkout, with `PYTHONPATH=src` selecting that checkout's library. The
-benchmark guide gives the full ABBA command and proof-comparison instructions.
-For one local invocation from the repository root:
+benchmark guide gives the ABBA command and proof-comparison instructions;
+fresh proofs and timings are required. One local invocation from the repository root:
 
 ```bash
 PYTHONPATH=src .venv/bin/python "$PWD/benchmarks/scenarios.py"

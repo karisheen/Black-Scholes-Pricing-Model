@@ -25,6 +25,7 @@ from quant_pricing.risk import (
     scenario_portfolio,
     value_portfolio,
 )
+from test_conditioned_risk import _reference
 
 NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
 USD = Underlying("ABC", "USD")
@@ -588,6 +589,101 @@ def test_scenario_uses_resolved_forward_distance_without_netting_source_calls():
     assert report.totals["USD"].value < 0.0
     assert report.totals["USD"] == _decimal_exposure(report.positions)
     assert check_limits(report, RiskLimits(max_position=0.0)) == ()
+
+
+@pytest.mark.parametrize("sign", (-1, 1))
+def test_opposing_carry_scenario_preserves_tail_value_and_signed_limit(sign):
+    class OrderedSmile:
+        def __init__(self):
+            self.calls = []
+
+        def volatility(self, log_moneyness, time_to_expiry):
+            self.calls.append((log_moneyness, time_to_expiry))
+            return (2.2e-6, 2.21e-6, 2.2e-6)[len(self.calls) - 1]
+
+    contract = replace(_contract(), multiplier=1e120)
+    quantities = tuple(sign * value for value in (2**54, -1, -(2**54)))
+    positions = tuple(Position(contract, quantity) for quantity in quantities)
+    source = OrderedSmile()
+    scenario = RiskScenario(
+        spot_return=-0.125,
+        rate_shift=0.03125,
+        elapsed_years=0.5,
+        volatility_shift=1e-8,
+        skew_shift=1e-3,
+        curvature_shift=0.02,
+    )
+    market = RiskInputs(80.0, source, 0.7132785457551782, 0.03125)
+    spot, time = 70.0, 0.5
+    rate = market.rate + scenario.rate_shift
+    with localcontext() as context:
+        context.prec = 220
+        s, t, r, q = map(Decimal.from_float, (spot, time, rate, market.dividend_yield))
+        x = (s / 100).ln() + (r - q) * t
+        expected_k = float(-x)
+        references = []
+        for base in (2.2e-6, 2.21e-6, 2.2e-6):
+            volatility = base + (
+                scenario.volatility_shift
+                + scenario.skew_shift * expected_k
+                + 0.5 * scenario.curvature_shift * expected_k * expected_k
+            )
+            reference = _reference(
+                "call",
+                (spot, 100.0, time, rate, volatility, market.dividend_yield),
+            )
+            references.append((reference["price"], reference["gamma"]))
+        units = Decimal(-sign) * Decimal.from_float(contract.multiplier)
+        expected_value = float(units * references[1][0])
+        expected_gamma = float(units * s * s * references[1][1])
+
+    report = scenario_portfolio(Portfolio(positions), NOW, {USD: market}, scenario)
+    assert tuple(row.position for row in report.positions) == positions
+    assert len(source.calls) == 3
+    for observed_k, observed_time in source.calls:
+        assert abs(observed_k - expected_k) <= 4 * ulp(expected_k)
+        assert observed_time == time
+    # Full repricing is checked against exact binary-input Decimal prices and
+    # density risks at the shocked S, r, T and nonzero q, not a production mark.
+    for row, (price, gamma) in zip(report.positions, references, strict=True):
+        for actual, reference in ((row.greeks.price, price), (row.greeks.gamma, gamma)):
+            target = float(reference)
+            assert target > 0.0
+            assert abs(actual - target) <= 2e-11 * target + 8 * ulp(target)
+    expected = _decimal_exposure(report.positions)
+    for groups in (
+        report.totals,
+        report.by_underlying,
+        report.by_expiry,
+        report.by_strike,
+        report.by_vol_bucket,
+    ):
+        assert tuple(groups.values()) == (expected,)
+    # Equal outer marks cancel exactly despite their huge signed quantities;
+    # the middle source observation leaves a genuinely signed economic residual.
+    assert report.totals["USD"].value == (
+        -sign * contract.multiplier * report.positions[1].greeks.price
+    )
+    for actual, target in (
+        (expected.value, expected_value),
+        (expected.gamma, expected_gamma),
+    ):
+        assert abs(actual - target) <= 2e-11 * abs(target) + 8 * ulp(target)
+    breaches = check_limits(
+        report,
+        RiskLimits(max_position=0.5, max_gamma=abs(expected_gamma) * (1 - 1e-10)),
+    )
+    assert [(breach.metric, breach.actual) for breach in breaches] == [
+        ("position", 1.0),
+        ("gamma", abs(expected.gamma)),
+    ]
+    assert (
+        check_limits(
+            report,
+            RiskLimits(max_position=1.0, max_gamma=abs(expected_gamma) * (1 + 1e-10)),
+        )
+        == ()
+    )
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))
