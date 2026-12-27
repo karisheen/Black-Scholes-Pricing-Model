@@ -35,6 +35,98 @@ amortizes that overhead and moves the distribution calculations into compiled
 NumPy/SciPy kernels. Results will vary by hardware and dependency version, so CI
 does not enforce a fragile wall-clock threshold.
 
+## Carry precision comparison
+
+This numerical-correction cost comparison uses published main
+`f5fc3164979ed80e8e910fc9f82fe1bb3a3c9ec1` (A) and carry-precision revision
+`5bdfe3dc494fafa2b5ce6cb4d24c16fb11a9c9f6` (B). It is separate from the historical
+comparisons below, not an identical-output acceleration claim.
+
+Both revisions ran the same public [`benchmarks/scenarios.py`](benchmarks/scenarios.py)
+driver. From either locked checkout, one invocation is:
+
+```bash
+PYTHONPATH=src .venv/bin/python /absolute/path/to/B/benchmarks/scenarios.py
+```
+
+Reuse the ABBA shell loop under **Reproduce with one public driver** below,
+setting `REFERENCE` to A, `OPTIMIZED` to B, and using a separate output directory.
+Keep its one-thread environment, tracing off, and GC enabled. These measurements
+used an Intel i5-7360U, Python 3.13.5, NumPy 2.5.1 and SciPy 1.18.0.
+Two ABBA blocks give four fresh processes per arm, each excluding its first
+invocation per workload and recording five warm calls. First invocations share
+an interpreter; they are not process-startup measurements. Pool the 20 warm
+samples per arm separately for each workload: nearest-rank wall p50/p95 use
+sorted entries 10/19, while process-CPU medians average entries 10/11.
+Fixture construction, imports and checks are outside timing.
+
+| Public scenario workload | A warm p50 / p95 (ms) | B warm p50 / p95 (ms) | A → B CPU median (ms) |
+| --- | ---: | ---: | ---: |
+| 48 positions, three scenarios | 22.768 / 24.212 | 23.193 / 37.408 | 22.668 → 23.161 |
+| 96 distinct contracts, two shocks | 28.265 / 28.722 | 29.371 / 30.436 | 28.204 → 29.290 |
+| Three positions, three scenarios | 1.314 / 1.394 | 1.327 / 1.358 | 1.312 → 1.325 |
+
+All three ordered input proofs match. Complete ordered-output proofs, including
+binary float values, match for the 48-position and small portfolios, **not** the
+96-contract portfolio. In its up-shock scenario, position index 43 (zero-based)
+has 1–2 ULP changes in Rho, Vanna and Speed that propagate through exposure
+groups. Each revision's scalar-Greek and aggregation checks still pass; matching
+source/validation controls and two matching fixtures are not an all-input or
+cross-platform exact-output proof. Compare the driver's `checks` and
+`source_and_validation_controls` before interpreting timings; do not require or
+claim equality for the known changed 96-contract output.
+
+The initial adverse tails above remain part of the result. A **separate BAAB**
+repeat used two fresh processes per arm and five warm samples per process,
+again excluding first invocations. With ten observations per arm, nearest-rank
+p95 is the maximum:
+
+| Separate repeat | A warm p50 / p95 (ms) | B warm p50 / p95 (ms) |
+| --- | ---: | ---: |
+| 48 positions, three scenarios | 22.746 / 25.356 | 22.880 / 31.046 |
+| 96 distinct contracts, two shocks | 28.620 / 41.049 | 29.658 / 37.779 |
+
+These repeat samples are not pooled with the initial results. All recorded
+swapout-counter deltas were zero; that is not an idle-host claim. Small,
+process-clustered samples and variable tails do not establish a latency guarantee.
+
+### Broadcast correction cost and portable path
+
+Separate synthetic call-price microbenchmarks used the same initial ABBA
+sampling protocol, not the scenario driver or the historical `pytest-benchmark`
+protocol. Ordinary 10,000-lane inputs linearly span spot 60–140, strike 80–120,
+maturity 1/365–2 and volatility 0.1–0.6, with rate 0.03 and yield 0.01.
+The dense 512-lane fixture deliberately opposes log-moneyness and carry:
+strike spans 70–150, alternating-sign log-moneyness magnitudes 0.015–0.18,
+maturity 0.25–2, yield 0.005–0.025 and volatility 0.12–0.55. After rounding
+spot to binary64, recompute `a = log1p((spot-strike)/strike)` and set
+`rate = yield - a*(1-f)/maturity`, with `f` geometrically spanning
+`1e-4`–`1e-2`. This cancellation density is synthetic, not a market-frequency
+estimate.
+
+| Call-price workload | A warm p50 / p95 (ms) | B warm p50 / p95 (ms) | A → B CPU median (ms) |
+| --- | ---: | ---: | ---: |
+| Ordinary 10,000-lane broadcast | 4.290 / 4.452 | 4.406 / 4.631 | 4.278 → 4.409 |
+| Dense 512-lane cancellation | 0.636 / 0.693 | 4.081 / 4.217 | 0.636 → 4.085 |
+
+Ordinary p50 increased **2.715%**; dense cancellation increased **541.857%**
+(about 6.42×). An additional untimed profiling invocation observed Decimal
+repair lanes increasing **1 → 100 of 512** in the dense case, versus **0 → 0**
+for ordinary broadcast. These are observed Decimal calls mapped to repaired
+lanes, not merely binary64 cancellation-mask estimates. Neither workload has
+identical ordered outputs across A and B. The separate BAAB dense repeat
+retained the cost: p50 **0.640 → 4.033 ms**, p95 **0.740 → 4.158 ms**.
+
+Both arms used their native settings; only B used extended arithmetic.
+A separate, unpaired, single-process B-only control forced the portable direct-Decimal
+path instead: after one excluded invocation, 12 warm calls per workload gave
+native → portable p50 **3.985 → 21.293 ms** for ordinary broadcast and
+**4.059 → 23.175 ms** for dense cancellation. This isolates path cost on the
+same host; it is neither another A/B comparison nor a measurement on different
+hardware, and is not pooled into either table. Platforms lacking suitable
+`longdouble` precision/range use that portable path; see
+[carry precision policy](docs/numerics.md#carry-precision-and-drift-roots).
+
 ## Corrected-reference scenario comparison
 
 This comparison uses the merged, numerically corrected reference

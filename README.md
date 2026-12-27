@@ -77,11 +77,24 @@ Greek conventions are explicit:
 
 Inputs are converted to binary64 and validated for finiteness, broadcasting,
 positive spot/strike, nonnegative maturity/volatility, and supported discount
-range. Near-equal spot/strike and opposing carry are conditioned before
-standardization. Pricing combines log-CDF subtraction with discounted intrinsic
-plus normalized OTM time value where cancellation requires it; Greek densities
-are scaled before final rounding. These are intentional numerical corrections,
-not bitwise compatibility with cancellation-damaged results.
+range. Near-equal spot/strike and opposing carry receive extra precision where
+needed, independently of volatility or other contracts in a batch. This uses
+extended precision where supported and Decimal for more severe cancellation
+or where suitable extended precision is unavailable.
+
+Prices combine discounted intrinsic with normalized OTM time value, with
+overlapping formulas for narrow diffusion, tails, and prices near the upper
+bound. Greek probabilities and densities are scaled before final rounding;
+near-zero risk terms receive additional cancellation repairs. These corrections
+can change prices, Greeks, IV decisions, and downstream limits. They do not
+promise bitwise agreement with older results or across platforms, or recover
+information lost when inputs were rounded.
+
+A computed zero diffusion width remains deterministic, even if the supplied
+volatility is positive. Boundary Greek values are operational conventions, not
+all one-sided limits at a payoff kink. A representable price does not guarantee
+representable Greeks; final underflow can produce zero, and subnormal results
+have no uniform relative-error guarantee.
 
 Black-76 accepts a positive discount factor `D` directly, including `D > 1`.
 Its zero-time or zero-volatility value is `D` times forward intrinsic; it never
@@ -99,10 +112,11 @@ The default relative price tolerance is `1e-12` of a bound-derived monetary
 scale; spot IV also accepts an absolute tolerance (default zero). Lower-bound
 proximity can return zero IV. A `volatility_bracket` exit is not a price-residual
 certificate. Low Vega and rounded quotes limit recoverable volatility even when
-repricing is accurate. Optimized scalar pricing, valuation, and solve-local reuse
-retain the conditioned formulas within conservative numerical and error-reporting
-domains; boundaries, sensitive carry cancellation, and observable NumPy/SciPy
-errors retain the full paths.
+repricing is accurate. Scalar pricing, valuation, and IV retain the same numerical
+policy within their supported domains; other cases use the full validated paths.
+NumPy and SciPy error settings remain observable: explicit raise modes can
+interrupt a calculation before a numerical repair, even when its final result
+would be representable.
 
 Signed portfolio exposures and P&L combine resolved binary inputs before final
 rounding, preserving small residual positions and execution fees after large
@@ -576,7 +590,7 @@ uv run mypy
 uv build
 ```
 
-The test suite validates:
+Public tests cover:
 
 - canonical published prices and Greeks for the $S=K=100$ one-year case;
 - analytic Greeks against central finite differences;
@@ -585,26 +599,44 @@ The test suite validates:
 - deterministic randomized parity across broad parameter ranges;
 - extreme moneyness, near expiry, zero volatility, negative rates, malformed
   inputs, and non-broadcastable arrays;
-- implied-volatility recovery and every documented failure regime;
-- monetary-scale invariance and final-iteration convergence in the solver; and
+- implied-volatility recovery, low-Vega and quote-rounding limitations, and
+  documented failure regimes;
+- monetary-scale invariance and final-iteration convergence in the solver;
+- independent high-precision price and risk references, carry-precision
+  transitions, near-zero Greeks, subnormal and deterministic boundaries,
+  scalar/broadcast isolation, and observable error modes; and
 - CLI, compatibility wrapper, dashboard calculation, layout, and callback
   initialization.
+
+The [public error budgets](docs/numerics.md#public-error-budgets-and-reproduction)
+apply to their stated fixtures, not all finite inputs. Scalar/broadcast agreement
+and IV round trips are consistency checks, not independent accuracy certificates;
+finite differences do not certify derivatives at expiry or a kink.
 
 ## Performance
 
 The public microbenchmarks cover scalar/broadcast pricing, scalar IV, synthetic
-quote reports, signed portfolio scenarios, and hedge-grid preparation.
-[BENCHMARKS.md](BENCHMARKS.md#corrected-reference-scenario-comparison) compares
-the merged corrected reference with the optimized checkout using the same public
-scenario driver: 48-position warm p50 was 170.559 → 22.698 ms, with exact
-input/output proof equality for the measured fixtures. Separate array and
-prepared-policy controls did not show a comparable gain.
+quote reports, signed portfolio scenarios, and hedge-grid preparation. The
+[historical #17/#18 corrected-reference scenario comparison](BENCHMARKS.md#corrected-reference-scenario-comparison)
+reported 48-position warm p50 of 170.559 → 22.698 ms, with exact input/output
+proof equality for those revisions and fixtures. It predates the carry-precision
+repairs; separate array and prepared-policy controls did not show a comparable
+gain.
 
-These are workload-specific measurements on an Intel i5-7360U, not a universal
-speedup or latency guarantee. Older pre-correction results are labeled historical
-and are not like-for-like numerical baselines. Warmup, error modes, dependencies,
-and hardware matter; small-sample p99 is not a reliable tail estimate, and traced
-allocations are not process RSS.
+The [carry-precision comparison](BENCHMARKS.md#carry-precision-comparison)
+measures the cost of the newer numerical policy, not an identical-output
+acceleration. With the same public scenario driver, 48-position warm p50 rose
+from 22.768 to 23.193 ms and p95 from 24.212 to 37.408 ms; the 96-contract
+workload also became slower. Ordered outputs matched exactly for the 48-position
+and small controls, but not for 96 contracts: Greek changes of 1–2 ULP propagate
+into grouped exposures. The guide retains the initial adverse observations and
+reports a separate tail repeat without pooling it into them.
+
+These are workload-specific measurements on an Intel i5-7360U, not a broad
+speedup or latency guarantee. Older pre-correction results are not like-for-like
+numerical baselines. Warmup, error modes, dependencies, and hardware matter;
+zero recorded swapout deltas do not establish an idle host. Small-sample p99 is
+not a reliable tail estimate, and traced allocations are not process RSS.
 
 See [benchmark provenance and reproduction](docs/numerics.md#benchmark-provenance)
 before comparing performance or interpreting historical speedups.
