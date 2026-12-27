@@ -34,3 +34,23 @@ conversion, broadcasting, and validation overhead. The vectorized path
 amortizes that overhead and moves the distribution calculations into compiled
 NumPy/SciPy kernels. Results will vary by hardware and dependency version, so CI
 does not enforce a fragile wall-clock threshold.
++
++## Scalar inversion
++
++From each locked checkout, run `PYTHONPATH=src .venv/bin/python /absolute/path/to/benchmarks/iv.py`
++using the same script from the newer tree. Compare the `checks` objects before
++timings. The synthetic report includes bid, midpoint and ask IVs, an invalid
++ask, two parity pairs and a sparse-fit refusal, not a completed calibration.
++
++| Workload | Base `87d2b71` p50 / p95 (ms) | Solve-local p50 / p95 (ms) |
++| --- | ---: | ---: |
++| Ten mixed spot solves | 123.217 / 169.865 | 3.825 / 5.132 |
++| Four-quote report | 57.268 / 63.630 | 5.081 / 13.743 |
++
++Intel i5-7360U, Python 3.13.5, NumPy 2.5.1, SciPy 1.18.0, one math thread.
++Two ABBA blocks of fresh processes; one untimed warmup then five warm samples
++per process. Nearest-rank quantiles pool 20 samples per arm. Inputs, imports
++and result checks are outside timing. The unchanged 10k vector-price control
++moved from 1.538 to 1.561 ms p50; these gains concern inversion, not batch
++pricing, provider latency or peak memory. A tight price residual alone does
++not establish accurate volatility when Vega is small.

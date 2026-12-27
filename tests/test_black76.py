@@ -142,6 +142,130 @@ def test_iv_bracketing_expansion_and_explicit_failures() -> None:
     assert exact.termination_reason == "price_residual"
 
 
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize(
+    ("forward", "strike", "time", "discount", "sigma", "vol_tol"),
+    [
+        (100.0, 100.0000000000001, 1.0, 1e100, 0.37, 1e-10),
+        (65.0, 100.0, 0.2, 1.1, 0.9, 1e-10),
+        (50.0, 100.0, 0.05, 0.9, 0.7, 1e-12),
+        (100.0, 100.0, 1.0, 1e-310, 0.37, 1e-10),
+        (1e300, 1e300, 1.0, 1e-300, 0.37, 1e-10),
+        (100.0, 100.0, 1.0, 0.95, 0.2, 1e-10),
+        (100.0, 100.0, 1.0, 0.95, 2.1, 1.0),
+    ],
+)
+def test_scalar_iv_matches_public_prices_and_diagnostics(
+    kind: str,
+    forward: float,
+    strike: float,
+    time: float,
+    discount: float,
+    sigma: float,
+    vol_tol: float,
+) -> None:
+    with np.errstate(under="ignore"):
+        target = float(price(kind, forward, strike, time, discount, sigma))
+        with np.errstate(over="warn", divide="warn", invalid="warn"):
+            actual = implied_volatility(
+                kind,
+                target,
+                forward,
+                strike,
+                time,
+                discount,
+                volatility_tolerance=vol_tol,
+            )
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            expected = implied_volatility(
+                kind,
+                target,
+                forward,
+                strike,
+                time,
+                discount,
+                volatility_tolerance=vol_tol,
+            )
+        model = float(price(kind, forward, strike, time, discount, actual.volatility))
+    assert actual == expected
+    for value, reference in (
+        (actual.volatility, expected.volatility),
+        (actual.model_price, expected.model_price),
+        (actual.residual, expected.residual),
+        (actual.normalized_residual, expected.normalized_residual),
+        *zip(actual.bracket, expected.bracket, strict=True),
+    ):
+        assert type(value) is float
+        assert value.hex() == reference.hex()
+    assert actual.model_price.hex() == model.hex()
+    assert actual.residual == model - target
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+def test_iv_bound_neighbors_preserve_bound_decisions(kind: str) -> None:
+    lower, upper = price_bounds(kind, 110.0, 100.0, 1.0, 1.1)
+    tolerance = 32.0 * math.ulp(upper)
+    result = implied_volatility(kind, lower - tolerance, 110.0, 100.0, 1.0, 1.1)
+    assert result.model_price == lower
+    assert result.volatility == 0.0
+    assert result.termination_reason == "lower_bound"
+    with pytest.raises(NoArbitrageError):
+        implied_volatility(
+            kind,
+            math.nextafter(lower - tolerance, -math.inf),
+            110.0,
+            100.0,
+            1.0,
+            1.1,
+        )
+    with pytest.raises(ImpliedVolatilityError, match="infinite"):
+        implied_volatility(kind, upper - tolerance, 110.0, 100.0, 1.0, 1.1)
+
+
+@pytest.mark.parametrize("mode", ["raise", "call"])
+def test_iv_preserves_discount_underflow_error_mode(mode: str) -> None:
+    events: list[tuple[str, int]] = []
+    previous = np.geterrcall()
+    try:
+        np.seterrcall(lambda message, flag: events.append((message, flag)))
+        with np.errstate(under=mode):
+            if mode == "raise":
+                with pytest.raises(FloatingPointError, match="underflow"):
+                    price_bounds("call", 1.0, 1.0, 1.0, 1e-310)
+                with pytest.raises(FloatingPointError, match="underflow"):
+                    implied_volatility("call", 0.0, 1.0, 1.0, 1.0, 1e-310)
+            else:
+                lower, _ = price_bounds("call", 1.0, 1.0, 1.0, 1e-310)
+                expected = events.copy()
+                events.clear()
+                result = implied_volatility("call", 0.0, 1.0, 1.0, 1.0, 1e-310)
+                assert expected
+                assert events == expected
+                assert result.model_price == lower
+                assert result.termination_reason == "lower_bound"
+    finally:
+        np.seterrcall(previous)
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+def test_iv_tiny_sigma_and_large_time_match_public_prices(kind: str) -> None:
+    target = float(price(kind, 100.0, 100.0, 1e240, 1.1, 3.7e-121))
+    result = implied_volatility(
+        kind,
+        target,
+        100.0,
+        100.0,
+        1e240,
+        1.1,
+        max_volatility=1e-120,
+        volatility_tolerance=1e-135,
+    )
+    assert result.volatility == pytest.approx(3.7e-121, rel=1e-9, abs=0.0)
+    assert result.model_price == price(
+        kind, 100.0, 100.0, 1e240, 1.1, result.volatility
+    )
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

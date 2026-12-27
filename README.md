@@ -90,6 +90,11 @@ Success returns volatility, iteration count, residual, normalized residual,
 termination reason, final bracket, and the repriced value. Bound violations,
 infinite-volatility limits, bracket failures, and iteration failures are
 distinct exceptions.
++
++Ordinary scalar spot and Black-76 solves reuse discounted log terms within
++one solve. Extreme inputs and observable floating-point error modes retain
++the general pricing path. See [IV benchmarks](BENCHMARKS.md#scalar-inversion)
++for the isolated solver and an offline quote report.
 
 Price convergence combines an absolute tolerance with a relative tolerance
 times a no-arbitrage-bound-derived monetary scale. The default absolute
