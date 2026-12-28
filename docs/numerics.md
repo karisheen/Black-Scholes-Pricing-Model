@@ -165,7 +165,7 @@ $H=(r-q)T/w-d_2/2$. At strictly positive maturity and volatility:
 | Theta | $-V_T=-A p\sigma/(2\sqrt{T})+s[qA\Phi(s d_1)-rB\Phi(s d_2)]$ |
 | Rho | $V_r=sTB\Phi(s d_2)$ |
 | Vanna | $V_{S\sigma}=-a p d_2/\sigma$ |
-| Volga (Vomma) | $V_{\sigma\sigma}=\mathrm{Vega}\,d_1d_2/\sigma$ |
+| Volga (Vomma) | $V_{\sigma\sigma}=\mathrm{Vega}\cdot d_1d_2/\sigma$ |
 | Charm | $-\partial_T\Delta=q\Delta-a pH/T$ |
 | Speed | $\partial_S\Gamma=-\Gamma(1+d_1/w)/S$ |
 | Color | $-\partial_T\Gamma=\Gamma[q+1/(2T)+d_1H/T]$ |
@@ -229,7 +229,7 @@ For example, let $M_{\max}$ be the largest binary64 float and take a call with
 $S=K=M_{\max}/4$, $T=8$, $r=0$, $\sigma=0.25$, and
 `q = nextafter(-0.03125, -infinity)`. Binary64 $\Phi(d_2)=0.5$ gives returned
 Rho $M_{\max}$, while the exact-input mathematical Rho is about
-$0.564\,\mathrm{ulp}(M_{\max})$ above it. CDF rounding can therefore move Rho
+$0.564\cdot\mathrm{ulp}(M_{\max})$ above it. CDF rounding can therefore move Rho
 across the representability boundary within one ULP. Higher-risk validation
 rejects nonfinite computed risks, not every mathematically out-of-range risk
 whose computed value is finite. See
@@ -365,7 +365,7 @@ naive sum of already rounded row displays. Individual nonfinite row exposures ar
 rejected; an unrepresentable aggregate, including gross exposure, can be infinite.
 
 P&L uses opening fixed-vol Delta, Gamma, and Vega with realized input changes.
-Its `theta` component is diffusion-only $-\sigma^2S^2\Gamma\,dt/2$ times
+Its `theta` component is diffusion-only $-\sigma^2S^2\Gamma\cdot dt/2$ times
 signed units; `carry` contains the rest of opening calendar Theta plus supplied
 signed carry cash. Trades are end-marked value plus signed execution cash and
 fees. Total is final minus initial value plus execution and carry cash. Products,
