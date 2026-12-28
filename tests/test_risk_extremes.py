@@ -1,6 +1,7 @@
 """Exact-input controls for rescued products and conditioned risk limits."""
 
 import math
+import sys
 from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Context, Decimal, localcontext
@@ -11,10 +12,16 @@ from io import StringIO
 import numpy as np
 import pytest
 
-from quant_pricing.black_scholes import OptionType, greeks, value_and_greeks
+from quant_pricing.black_scholes import OptionType, Valuation, greeks, value_and_greeks
 from quant_pricing.exceptions import InputValidationError
 from quant_pricing.market import OptionContract, Portfolio, Position, Underlying
-from quant_pricing.risk import Exposure, RiskInputs, advanced_greeks, value_portfolio
+from quant_pricing.risk import (
+    Exposure,
+    RiskGreeks,
+    RiskInputs,
+    advanced_greeks,
+    value_portfolio,
+)
 from test_conditioned_risk import _normal, _normalizer
 
 _TINY = float.fromhex("0x0.0000000000001p-1022")
@@ -28,7 +35,7 @@ _CONSUMERS = (greeks, value_and_greeks, advanced_greeks)
 
 def _risks(consumer, kind, inputs):
     result = consumer(kind, *inputs)
-    return result.greeks if consumer is value_and_greeks else result
+    return result.greeks if isinstance(result, Valuation) else result
 
 
 def _assert_risk(actual, expected, name, scale=None):
@@ -117,10 +124,10 @@ def _assert_boundary_result(consumer, kind, inputs, name, expected):
             consumer(kind, *inputs)
         return
     result = consumer(kind, *inputs)
-    if consumer is value_and_greeks:
+    if isinstance(result, Valuation):
         assert math.isfinite(result.price)
         result = result.greeks
-    elif consumer is advanced_greeks:
+    elif isinstance(result, RiskGreeks):
         assert math.isfinite(result.price)
     actual = getattr(result, name)
     if expected.is_infinite():
@@ -155,6 +162,82 @@ def test_rho_binary64_boundary_uses_exact_product_and_probability(case, volatili
             if volatility == 0.0 and consumer is advanced_greeks:
                 continue
             _assert_boundary_result(consumer, "call", inputs, "rho", expected)
+
+
+@pytest.mark.parametrize("kind", ("call", "put"))
+@pytest.mark.parametrize("volatility", (0.0, 0.25))
+def test_rho_exact_maximum_retains_sign_and_direct_product_observers(kind, volatility):
+    maximum = sys.float_info.max
+    if volatility:
+        inputs = (maximum / 4, maximum / 4, 8.0, 0.0, volatility, -0.03125)
+    else:
+        inputs = (maximum, maximum, 2.0, 0.0, volatility, 0.0)
+    spot, strike, time, rate, sigma, dividend = map(Fraction, inputs)
+    assert spot == strike and rate == 0
+    # Both the deterministic exercise weight and Phi(d2=0) are exactly 1/2.
+    # Prove the root and limit rationally: a rounded Decimal oracle must not
+    # turn equality at the largest binary64 value into apparent overflow.
+    assert rate - dividend - sigma * sigma / 2 == 0
+    assert time * strike / 2 == Fraction(maximum)
+    expected = maximum if kind == "call" else -maximum
+    consumers = _CONSUMERS if volatility else _CONSUMERS[:2]
+    original_handler, original_policy = np.geterrcall(), np.geterr()
+    for consumer in consumers:
+        with np.errstate(all="ignore"):
+            result = _risks(consumer, kind, inputs)
+            assert result.rho == expected
+            if consumer is advanced_greeks:
+                assert all(
+                    math.isfinite(getattr(result, field.name))
+                    for field in fields(result)
+                )
+            else:
+                broadcast = tuple(np.array([value, value]) for value in inputs)
+                actual = np.asarray(_risks(consumer, kind, broadcast).rho)
+                assert actual.shape == (2,)
+                assert np.all(actual == expected)
+        # K*T still overflows before the exact half-weight rescues Rho.
+        with np.errstate(all="ignore", over="raise"), pytest.raises(FloatingPointError):
+            consumer(kind, *inputs)
+        with (
+            np.errstate(all="ignore", over="warn"),
+            pytest.warns(RuntimeWarning, match="overflow"),
+        ):
+            assert _risks(consumer, kind, inputs).rho == expected
+        events = []
+        try:
+            np.seterrcall(
+                lambda message, status, events=events: events.append((message, status))
+            )
+            with np.errstate(all="ignore", over="call"):
+                assert _risks(consumer, kind, inputs).rho == expected
+            assert any(status & 2 for _, status in events)
+        finally:
+            np.seterrcall(original_handler)
+        assert np.geterr() == original_policy
+        assert np.geterrcall() is original_handler
+
+
+@pytest.mark.parametrize("kind", ("call", "put"))
+@pytest.mark.parametrize("rate", (-_TINY, _TINY))
+def test_rho_exact_maximum_resolves_minimum_rate_displacement(kind, rate):
+    maximum = sys.float_info.max
+    inputs = (maximum / 4, maximum / 4, 8.0, rate, 0.0, rate)
+    # Equal spot/strike and rates give an exact half exercise weight, so
+    # |Rho| = maximum * exp(-8*rate). Positive rates round back to maximum:
+    # 0 < 1-exp(-z) < z, and even maximum*z is below half an ULP.
+    # Negative rates exceed the true finite range, however tiny the excess.
+    displacement_bound = Fraction(maximum) * 8 * Fraction(_TINY)
+    assert 0 < displacement_bound < Fraction(math.ulp(maximum)) / 2
+    magnitude = maximum if rate > 0 else math.inf
+    expected = magnitude if kind == "call" else -magnitude
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS[:2]:
+            assert _risks(consumer, kind, inputs).rho == expected
+            broadcast = tuple(np.array([value, value]) for value in inputs)
+            actual = np.asarray(_risks(consumer, kind, broadcast).rho)
+            assert actual.shape == (2,)
+            assert np.all(actual == expected)
 
 
 def test_rho_boundary_mixed_broadcast_keeps_finite_and_overflow_lanes():
@@ -194,6 +277,73 @@ def test_theta_near_maximum_discounted_asset_remains_finite(kind, volatility):
                     consumer(kind, *inputs)
             else:
                 _assert_boundary_result(consumer, kind, inputs, "theta", expected)
+
+
+@pytest.mark.parametrize("kind", ("call", "put"))
+@pytest.mark.parametrize("overflow", (False, True))
+def test_theta_rate_product_classifies_true_overflow_with_finite_money(kind, overflow):
+    money = math.ldexp(1.0 - 640 * 2.0**-53, 1024)
+    time = 576 * 2.0**-53 * (1.0 - 2.0**-46)
+    carry = -(1.0 + 2.0**-46) if overflow else -1.0
+    inputs = (
+        (money, 1.0, time, 0.0, 0.25, carry)
+        if kind == "call"
+        else (1.0, money, time, carry, 0.25, 0.0)
+    )
+    with localcontext(Context(prec=450)):
+        spot, strike, maturity, rate, sigma, dividend = map(Decimal.from_float, inputs)
+        asset = spot * (-dividend * maturity).exp()
+        bond = strike * (-rate * maturity).exp()
+        maximum = Decimal.from_float(sys.float_info.max)
+        assert 0 < asset < maximum and 0 < bond < maximum
+        magnitude = -(dividend * asset if kind == "call" else rate * bond)
+        width = sigma * maturity.sqrt()
+        distance = (spot / strike).ln() + (rate - dividend) * maturity
+        first, second = distance / width + width / 2, distance / width - width / 2
+        sign = 1 if kind == "call" else -1
+        assert min(sign * first, sign * second) > 100
+        # Mills' inequality bounds the exercise-tail correction and diffusion.
+        # Classify the true Theta, not just the dominant saturated carry leg.
+        density_bound = Decimal(-5000).exp()
+        error_bound = (
+            magnitude * density_bound / 100
+            + asset * density_bound * sigma / (2 * maturity.sqrt())
+        )
+        assert error_bound < Decimal("1e-1000")
+        if overflow:
+            excess_ulps = (magnitude - maximum) / Decimal.from_float(
+                math.ulp(sys.float_info.max)
+            )
+            assert Decimal("64.99") < excess_ulps < 65
+            assert magnitude - error_bound > maximum
+        else:
+            assert magnitude - error_bound > 0
+            assert magnitude + error_bound < maximum
+        expected = -magnitude
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS:
+            if overflow and consumer is advanced_greeks:
+                with pytest.raises(InputValidationError):
+                    consumer(kind, *inputs)
+                continue
+            result = consumer(kind, *inputs)
+            if isinstance(result, Valuation):
+                assert math.isfinite(result.price)
+                result = result.greeks
+            elif isinstance(result, RiskGreeks):
+                assert all(
+                    math.isfinite(getattr(result, field.name))
+                    for field in fields(result)
+                )
+            if overflow:
+                assert result.theta == -math.inf
+            else:
+                _assert_risk(result.theta, expected, "theta")
+            if consumer is not advanced_greeks:
+                broadcast = tuple(np.array([value, value]) for value in inputs)
+                actual = np.asarray(_risks(consumer, kind, broadcast).theta)
+                assert actual.shape == (2,)
+                assert np.all(actual == result.theta)
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))

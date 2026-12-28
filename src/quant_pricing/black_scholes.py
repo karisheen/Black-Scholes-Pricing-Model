@@ -11,6 +11,7 @@ import math
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from enum import Enum
+from fractions import Fraction
 from typing import TypeAlias
 
 import numpy as np
@@ -167,7 +168,11 @@ def _to_public(array: FloatArray) -> NumericResult:
     return float(array) if array.ndim == 0 else array
 
 
-def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
+def _log_discounted_assets(
+    inputs: _Inputs,
+    *,
+    validated: list[tuple[bool, NDArray[np.bool_], FloatArray]] | None = None,
+) -> tuple[FloatArray, FloatArray]:
     log_spot = np.asarray(
         np.log(inputs.spot) - inputs.dividend_yield * inputs.time_to_expiry
     )
@@ -179,7 +184,7 @@ def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
         near_limit = logarithm >= _LOG_FLOAT_MAX - 1e-12
         if np.any(near_limit):
             try:
-                _discounted_value(
+                money = _discounted_value(
                     value[near_limit],
                     rate[near_limit],
                     inputs.time_to_expiry[near_limit],
@@ -189,11 +194,27 @@ def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
                 raise InputValidationError(
                     f"discounted {name} exceeds float range"
                 ) from error
+            if validated is not None:
+                validated.append((name == "spot", near_limit, money))
             # Original-input validation above distinguishes genuine overflow
             # from a rounded log one step above the limit. Do not let that
             # rounding create an overflow in Greeks or observer replay.
             np.minimum(logarithm, _LOG_FLOAT_MAX, out=logarithm)
     return log_spot, log_strike
+
+
+def _range_decimal_context() -> Context:
+    """Create an isolated range-refinement context with fresh flags and traps."""
+    return Context(
+        prec=80,
+        rounding=ROUND_HALF_EVEN,
+        Emin=-999999,
+        Emax=999999,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[],
+    )
 
 
 def _discounted_value(
@@ -210,18 +231,7 @@ def _discounted_value(
         result = np.asarray(value * np.exp(-exponent))
         repair = (np.abs(exponent) > 16.0) | ~np.isfinite(result) | precise
     if np.any(repair):
-        with localcontext(
-            Context(
-                prec=80,
-                rounding=ROUND_HALF_EVEN,
-                Emin=-999999,
-                Emax=999999,
-                capitals=1,
-                clamp=0,
-                flags=[],
-                traps=[],
-            )
-        ):
+        with localcontext(_range_decimal_context()):
             maximum = Decimal.from_float(float(np.finfo(np.float64).max))
             for index in np.flatnonzero(repair):
                 money = Decimal.from_float(float(value.flat[index]))
@@ -612,6 +622,33 @@ def _scaled_normal(
     return value
 
 
+def _discounted_ratio_exceeds_one(ratio: Fraction, power: Fraction) -> bool:
+    """Compare a positive rational ratio times exp(-nonzero dyadic power) to 1."""
+    if ratio == 1:
+        # exp(-rT) can round to one even in Decimal. Its direction still
+        # decides a true range failure.
+        return power < 0
+    # Bound log(ratio) from exact integers, refining only ambiguous comparisons.
+    # For rational ratio != 1, log(ratio) is transcendental and cannot equal
+    # the nonzero dyadic power. The shrinking enclosure therefore separates
+    # them at finite precision, even for tiny original rate/time products.
+    with localcontext() as comparison:
+        while True:
+            numerator_log = Decimal(ratio.numerator).ln()
+            denominator_log = Decimal(ratio.denominator).ln()
+            lower = (
+                numerator_log.next_minus() - denominator_log.next_plus()
+            ).next_minus()
+            upper = (
+                numerator_log.next_plus() - denominator_log.next_minus()
+            ).next_plus()
+            if Fraction(lower) > power:
+                return True
+            if Fraction(upper) < power:
+                return False
+            comparison.prec *= 2
+
+
 def _repair_rho(
     value: FloatArray,
     log_strike: FloatArray,
@@ -672,18 +709,7 @@ def _repair_rho(
             # a recoverable neighbor. Resolve only this thin band from the
             # original factors, after all direct products and CDF diagnostics.
             repaired_indices = np.flatnonzero(repair)
-            with localcontext(
-                Context(
-                    prec=80,
-                    rounding=ROUND_HALF_EVEN,
-                    Emin=-999999,
-                    Emax=999999,
-                    capitals=1,
-                    clamp=0,
-                    flags=[],
-                    traps=[],
-                )
-            ):
+            with localcontext(_range_decimal_context()):
                 maximum = Decimal.from_float(float(np.finfo(np.float64).max))
                 for offset in np.flatnonzero(near_limit):
                     index = repaired_indices[offset]
@@ -695,9 +721,29 @@ def _repair_rho(
                         weight = Decimal.from_float(
                             float(log_probability[offset])
                         ).exp()
-                    amount = money * expiry * (-power).exp() * weight
+                        amount = money * expiry * (-power).exp() * weight
+                        exceeds = amount > maximum
+                    else:
+                        # All three original factors are dyadic. In particular,
+                        # an exact maximum must not be compared with its rounded
+                        # 80-digit Decimal product.
+                        product = Fraction(money) * Fraction(expiry) * Fraction(weight)
+                        limit = Fraction(maximum)
+                        if power == 0:
+                            replacement[offset] = math.copysign(
+                                math.inf if product > limit else float(product),
+                                float(probability.flat[index]),
+                            )
+                            continue
+                        exact_power = Fraction(float(rate.flat[index])) * Fraction(
+                            expiry
+                        )
+                        exceeds = _discounted_ratio_exceeds_one(
+                            product / limit, exact_power
+                        )
+                        amount = money * expiry * (-power).exp() * weight
                     replacement[offset] = math.copysign(
-                        math.inf if amount > maximum else float(amount),
+                        math.inf if exceeds else float(amount),
                         float(probability.flat[index]),
                     )
         value = np.asarray(value)
@@ -951,9 +997,20 @@ def greeks(
 
 
 def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
-    log_spot, log_strike = _log_discounted_assets(inputs)
+    validated: list[tuple[bool, NDArray[np.bool_], FloatArray]] = []
+    log_spot, log_strike = _log_discounted_assets(inputs, validated=validated)
     discounted_spot = np.exp(log_spot)
     discounted_strike = np.exp(log_strike)
+    # Keep safe log exponentials and their diagnostics, but do not discard
+    # precisely validated money at the upper boundary. Carry multiplication
+    # must see that money before reporting or repairing its own overflow.
+    for is_spot, selected, money in validated:
+        if is_spot:
+            discounted_spot = np.asarray(discounted_spot)
+            discounted_spot[selected] = money
+        else:
+            discounted_strike = np.asarray(discounted_strike)
+            discounted_strike[selected] = money
     discount_yield = np.exp(-inputs.dividend_yield * inputs.time_to_expiry)
 
     expiry = inputs.time_to_expiry == 0.0
