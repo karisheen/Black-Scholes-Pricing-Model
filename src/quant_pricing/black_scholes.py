@@ -202,12 +202,21 @@ def _repair_standardized(
 ) -> tuple[FloatArray, FloatArray]:
     """Recover drift zeros and tiny geometry from the original inputs."""
     with np.errstate(under="ignore", invalid="ignore"):
+        root_distance = np.minimum(np.abs(first), np.abs(second))
         repair = (
             (inputs.time_to_expiry > 0.0)
             & (width > 0.0)
             & np.isfinite(width)
             & (
-                (np.minimum(np.abs(first), np.abs(second)) <= width * 2.0**-12)
+                (root_distance <= width * 2.0**-12)
+                # Equal assets leave only carry versus variance: losing five
+                # bits already warrants exact drift arithmetic. Equal-rate ATM
+                # terms are +/-width/2, so ordinary ATM avoids this repair.
+                | (
+                    (inputs.spot == inputs.strike)
+                    & (inputs.rate != inputs.dividend_yield)
+                    & (root_distance <= width * 2.0**-5)
+                )
                 | (width < np.finfo(np.float64).tiny)
                 | (
                     (inputs.spot == inputs.strike)
@@ -387,6 +396,64 @@ def _scaled_normal(
             if multiplier is not None:
                 replacement = np.copysign(replacement, multiplier[repair])
             value[repair] = replacement
+    return value
+
+
+def _repair_rho(
+    value: FloatArray,
+    log_strike: FloatArray,
+    time: FloatArray,
+    strike_time: FloatArray,
+    discount: FloatArray,
+    discounted_time: FloatArray,
+    probability: FloatArray,
+    active: NDArray[np.bool_],
+    argument: FloatArray | None = None,
+) -> FloatArray:
+    """Recover only Rho scales lost by its already-observed direct products."""
+    tiny = np.finfo(np.float64).tiny
+    lost_scale = (
+        (strike_time < tiny)
+        | np.isinf(strike_time)
+        | (discount < tiny)
+        | np.isinf(discount)
+        | (discounted_time < tiny)
+        | np.isinf(discounted_time)
+    )
+    if argument is None:
+        # Preserve the deterministic path's final-subnormal repair as well.
+        lost_scale |= np.isfinite(value) & (np.abs(value) < tiny) & (probability != 0.0)
+    else:
+        # _scaled_normal has already reconstructed finite tails from the full
+        # log scale. Only unresolved nonfinite tails need another recovery;
+        # repeating log_ndtr would also repeat its observable diagnostics.
+        lost_scale &= ~((argument < -35.0) & np.isfinite(value))
+    repair = (
+        active
+        & lost_scale
+        & (time > 0.0)
+        & np.isfinite(time)
+        & np.isfinite(log_strike)
+        & np.isfinite(probability)
+    )
+    if np.any(repair):
+        # Direct overflow/underflow and inf*0 have already been reported.
+        # Reconstruct from original monetary/time scales, not rounded K*T or
+        # discount factors; a subnormal intermediate can lose significand bits
+        # even when the final Rho is normal. Do not hide a true range failure.
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            log_probability = np.log(np.abs(probability[repair]))
+            if argument is not None:
+                selected = argument[repair]
+                tail = selected < -35.0
+                if np.any(tail):
+                    log_probability[tail] = special.log_ndtr(selected[tail])
+            replacement = np.copysign(
+                np.exp(log_strike[repair] + np.log(time[repair]) + log_probability),
+                probability[repair],
+            )
+        value = np.asarray(value)
+        value[repair] = np.where(np.isfinite(replacement), replacement, value[repair])
     return value
 
 
@@ -677,45 +744,32 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             forward_greater, 1.0, np.where(forward_equal, 0.5, 0.0)
         )
         delta_value = expiry_weight
-        rho_value = deterministic_weight * (
-            inputs.strike
-            * inputs.time_to_expiry
-            * np.exp(-inputs.rate * inputs.time_to_expiry)
-        )
     else:
         expiry_weight = np.where(spot_greater, 0.0, np.where(spot_equal, -0.5, -1.0))
         deterministic_weight = np.where(
             forward_greater, 0.0, np.where(forward_equal, -0.5, -1.0)
         )
         delta_value = expiry_weight
-        rho_value = deterministic_weight * (
-            inputs.strike
-            * inputs.time_to_expiry
-            * np.exp(-inputs.rate * inputs.time_to_expiry)
-        )
+    rho_strike_time = inputs.strike * inputs.time_to_expiry
+    rho_discount = np.exp(-inputs.rate * inputs.time_to_expiry)
+    rho_scale = rho_strike_time * rho_discount
+    rho_value = deterministic_weight * rho_scale
 
     asset_carry = np.asarray(inputs.dividend_yield * discounted_spot)
     strike_carry = np.asarray(inputs.rate * discounted_strike)
     if np.any(deterministic):
         asset_carry = _scaled_normal(asset_carry, log_spot, None, inputs.dividend_yield)
         strike_carry = _scaled_normal(strike_carry, log_strike, None, inputs.rate)
-        scaled_rho = (
-            deterministic
-            & (deterministic_weight != 0.0)
-            & np.isfinite(rho_value)
-            & (np.abs(rho_value) < np.finfo(np.float64).tiny)
+        rho_value = _repair_rho(
+            rho_value,
+            log_strike,
+            inputs.time_to_expiry,
+            rho_strike_time,
+            rho_discount,
+            rho_scale,
+            deterministic_weight,
+            deterministic,
         )
-        if np.any(scaled_rho):
-            rho_value = np.asarray(rho_value)
-            with np.errstate(under="ignore"):
-                rho_value[scaled_rho] = np.copysign(
-                    np.exp(
-                        log_strike[scaled_rho]
-                        + np.log(inputs.time_to_expiry[scaled_rho])
-                        + np.log(np.abs(deterministic_weight[scaled_rho]))
-                    ),
-                    deterministic_weight[scaled_rho],
-                )
     theta_value = np.asarray(deterministic_weight * (asset_carry - strike_carry))
     conditioned = (
         deterministic
@@ -785,16 +839,27 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             first_argument,
             tail_cutoff=delta_tail_cutoff,
         )
-        regular_rho = sign * _scaled_normal(
-            np.asarray(
-                inputs.strike
-                * inputs.time_to_expiry
-                * np.exp(-inputs.rate * inputs.time_to_expiry)
-                * ndtr(second_argument)
-            ),
+        # Re-evaluate both products here: earlier diagnostics can mutate inputs.
+        rho_strike_time = inputs.strike * inputs.time_to_expiry
+        rho_discount = np.exp(-inputs.rate * inputs.time_to_expiry)
+        rho_scale = rho_strike_time * rho_discount
+        rho_probability = ndtr(second_argument)
+        regular_rho = _scaled_normal(
+            np.asarray(rho_scale * rho_probability),
             log_strike,
             second_argument,
             inputs.time_to_expiry,
+        )
+        regular_rho = sign * _repair_rho(
+            regular_rho,
+            log_strike,
+            inputs.time_to_expiry,
+            rho_strike_time,
+            rho_discount,
+            rho_scale,
+            rho_probability,
+            regular,
+            second_argument,
         )
         # Retain the two theta CDF evaluations: SciPy error reporting is part
         # of the public arithmetic, including when a carry coefficient is zero.
@@ -846,8 +911,24 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             # Use the price identity only where the direct carry legs cancel.
             # Deep ITM options instead retain the small discounted strike leg.
             carry_rate = inputs.rate[conditioned]
-            price_log_spot = log_spot[conditioned]
-            price_log_strike = log_strike[conditioned]
+            price_log_spot, price_log_strike, price_x, price_width = (
+                _tiny_spot_geometry(inputs, log_spot, log_strike, x, total_volatility)
+            )
+            assert price_width is not None
+            shifted = price_width is not total_volatility
+            price_log_spot = price_log_spot[conditioned]
+            price_log_strike = price_log_strike[conditioned]
+            price_x = price_x[conditioned]
+            price_width = price_width[conditioned]
+            price_first, price_second = first[conditioned], second[conditioned]
+            if shifted:
+                # Reuse the premium's exponent transfer before multiplying by
+                # carry. Recompute only changed geometry, retaining precise
+                # drift roots in other broadcast lanes and computed-zero policy.
+                changed = price_width != total_volatility[conditioned]
+                price_first[changed], price_second[changed] = _standardized_log_terms(
+                    price_x[changed], price_width[changed]
+                )
             log_scale = np.log(np.abs(carry_rate))
             # Scale before pricing when the multiplier can rescue a rounded
             # premium. Keep both shifted assets finite, including the inactive
@@ -861,10 +942,10 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
                 kind is OptionType.CALL,
                 price_log_spot + log_scale,
                 price_log_strike + log_scale,
-                x[conditioned],
-                total_volatility[conditioned],
-                first[conditioned],
-                second[conditioned],
+                price_x,
+                price_width,
+                price_first,
+                price_second,
             )
             price_carry = np.copysign(regular_price, carry_rate)
             price_carry[~scaled_price] = (
@@ -969,7 +1050,9 @@ def _scalar_valuation(
     second = scaled - 0.5 * width
     if abs(first) > 20.0 or abs(second) > 20.0:
         return None
-    if min(abs(first), abs(second)) <= width * 2.0**-12:
+    # Match the full kernel's five-lost-bit equal-asset drift selector.
+    root_fraction = 2.0**-5 if spot == strike else 2.0**-12
+    if min(abs(first), abs(second)) <= width * root_fraction:
         precise_first, precise_second = precise_standardized(
             spot, strike, time, rate, volatility, dividend_yield
         )
