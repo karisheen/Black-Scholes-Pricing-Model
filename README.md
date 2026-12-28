@@ -135,16 +135,23 @@ corrections, and primary references. There is no all-input precision guarantee.
 ## Installation
 
 The supported Python versions are 3.10 and newer. Install
-[uv](https://docs.astral.sh/uv/getting-started/installation/) first; `uv.lock`
-records the resolved environment used by CI and the reference benchmark.
-The following installs the dashboard and Parquet replay extras, development
-tools, and benchmark tools into the project environment:
+[uv](https://docs.astral.sh/uv/getting-started/installation/) first; the active
+`uv.lock` records the resolved project dependencies used by CI. It does not
+recreate historical benchmark environments or pin the isolated build backend:
+historical measurements retain their recorded dependency versions, while
+isolated builds resolve `[build-system]` requirements separately.
+The following installs the dashboard and Parquet replay extras and development
+tools into the project environment:
 
 ```bash
 git clone https://github.com/karisheen/Black-Scholes-Pricing-Model.git
 cd Black-Scholes-Pricing-Model
-uv sync --locked --extra dashboard --extra replay --group dev --group benchmark
+uv sync --locked --extra dashboard --extra replay --group dev
 ```
+
+Benchmark tools are optional. The [benchmark recipe](BENCHMARKS.md#method)
+selects the `benchmark` group explicitly; run it separately from quality checks.
+Keep `pytest-benchmark` out of coverage runs.
 
 For library-only use with `pip`:
 
@@ -586,11 +593,16 @@ identities, reproduction details, measured trade-offs, and limitations.
 
 ## Validation and quality checks
 
+Resynchronize the locked dashboard/replay/development environment first, removing
+optional benchmark tools. Run the checks in that environment without resyncing;
+the distribution build uses its separate isolated build requirements.
+
 ```bash
-uv run pytest --cov --cov-report=term-missing
-uv run ruff format --check .
-uv run ruff check .
-uv run mypy
+uv sync --locked --extra dashboard --extra replay --group dev
+uv run --no-sync pytest --cov --cov-report=term-missing
+uv run --no-sync ruff format --check .
+uv run --no-sync ruff check .
+uv run --no-sync mypy
 uv build
 ```
 

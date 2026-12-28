@@ -16,7 +16,7 @@ contract.
 Reproduce the run with:
 
 ```bash
-uv run --group benchmark pytest benchmarks/test_pricing_benchmarks.py --benchmark-only
+uv run --locked --group benchmark pytest -x benchmarks/test_pricing_benchmarks.py
 ```
 
 ## Historical scalar/broadcast reference
