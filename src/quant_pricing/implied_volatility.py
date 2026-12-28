@@ -272,7 +272,9 @@ def implied_volatility(
             f"{kind.value} price {target:.16g} is outside no-arbitrage bounds "
             f"[{lower_bound:.16g}, {upper_bound:.16g}]"
         )
-    if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
+    # Only the lower gap becomes a solver residual. An overflowing positive
+    # upper gap is harmless when the finite target qualifies at the lower bound.
+    if not math.isfinite(lower_gap):
         raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
 
     low = high = 0.0
@@ -312,12 +314,14 @@ def implied_volatility(
         )
     if not math.isfinite(effective_price_tolerance):
         raise ImpliedVolatilityError("nonfinite implied-volatility price tolerance")
-    if -lower_gap <= max(bound_tolerance, effective_price_tolerance):
-        return result(0.0, lower_bound, 0, "lower_bound")
-    if upper_gap <= bound_tolerance:
+    # Upper proximity takes precedence over a loose solve tolerance, except
+    # where the financial bound allowances also identify the lower endpoint.
+    if upper_gap <= bound_tolerance and -lower_gap > bound_tolerance:
         raise ImpliedVolatilityError(
             f"{kind.value} price at its upper bound requires infinite volatility"
         )
+    if -lower_gap <= max(bound_tolerance, effective_price_tolerance):
+        return result(0.0, lower_bound, 0, "lower_bound")
 
     kernel = None
     if (

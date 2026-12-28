@@ -122,3 +122,80 @@ def test_carry_handoff_log_and_variance_roots(
     dividend = direction * -0.03125
     sigma = float.fromhex(sigma_hex)
     _check_adjacent_rate_and_volatility((spot, strike, 0.375, rate, sigma, dividend))
+
+
+@pytest.mark.parametrize("extended", (True, False), ids=("native", "portable"))
+@pytest.mark.parametrize("root_sign", (1, -1), ids=("d1", "d2"))
+@pytest.mark.parametrize("residual_sign", (-1, 1))
+@pytest.mark.parametrize("fraction", (0.25, 2.0**-8))
+@pytest.mark.parametrize(("time", "sigma"), ((1.0, 0.25), (0.7, 0.37)))
+def test_equal_spot_moderate_drift_boundaries(
+    monkeypatch, extended, root_sign, residual_sign, fraction, time, sigma
+):
+    if not extended:
+        monkeypatch.setattr(_black, "_HAS_EXTENDED", False)
+    # Construct the original rate from d_root / width = +/- fraction.
+    # Adjacent rates and volatilities straddle both precision handoffs.
+    dividend = -0.03125
+    with localcontext(Context(prec=110)):
+        variance = Decimal.from_float(sigma) ** 2
+        rate = float(
+            Decimal.from_float(dividend)
+            - root_sign * variance / 2
+            + residual_sign * variance * Decimal.from_float(fraction)
+        )
+    _check_adjacent_rate_and_volatility((128.0, 128.0, time, rate, sigma, dividend))
+
+
+@pytest.mark.parametrize("extended", (True, False), ids=("native", "portable"))
+def test_mixed_drift_geometry_is_shape_and_input_independent(monkeypatch, extended):
+    if not extended:
+        monkeypatch.setattr(_black, "_HAS_EXTENDED", False)
+    # Mix ordinary non-root drift, no cancellation, severe roots and unequal
+    # assets. Every expectation comes from these original binary64 inputs.
+    markets = np.array(
+        [
+            (128.0, 128.0, 1.0, 0.03, 0.25, 0.01),
+            (128.0, 128.0, 1.0, 0.01, 0.25, 0.01),
+            (120.0, 128.0, 0.7, 0.03, 0.25, 0.01),
+            (128.0, 128.0, 0.7, -0.04, 0.25, -0.01),
+            (128.0, 128.0, 1.0, -0.03125 + 2.0**-24, 0.25, 0.0),
+            (128.0, 128.0, 1.0, 0.03125 - 2.0**-24, 0.25, 0.0),
+            (math.nextafter(128.0, math.inf), 128.0, 1.0, -0.03125, 0.25, 0.0),
+            (math.nextafter(128.0, 0.0), 128.0, 1.0, 0.03125, 0.25, 0.0),
+        ],
+        dtype=np.float64,
+    )
+    sigmas = np.array(
+        [[math.nextafter(0.25, 0.0), 0.25, math.nextafter(0.25, math.inf)]]
+    )
+    inputs = tuple(
+        sigmas if column == 4 else markets[:, column, None] for column in range(6)
+    )
+    original_inputs = tuple(value.copy() for value in inputs)
+    terms = black_scholes.d1_d2(*inputs)
+    reversed_terms = black_scholes.d1_d2(
+        *(value if column == 4 else value[::-1] for column, value in enumerate(inputs))
+    )
+    for values, reversed_values in zip(terms, reversed_terms, strict=True):
+        assert isinstance(values, np.ndarray)
+        assert isinstance(reversed_values, np.ndarray)
+        assert values.shape == (len(markets), 3)
+        assert values.dtype == np.dtype(np.float64)
+        np.testing.assert_array_equal(values, reversed_values[::-1])
+    for row, market in enumerate(markets):
+        spot, strike, time, rate, _, dividend = map(float, market)
+        for column, sigma in enumerate(sigmas[0]):
+            coordinates = (spot, strike, time, rate, float(sigma), dividend)
+            scalar_terms = black_scholes.d1_d2(*coordinates)
+            reference = _reference_terms(coordinates)
+            for values, scalar, expected in zip(
+                terms, scalar_terms, reference, strict=True
+            ):
+                assert isinstance(values, np.ndarray)
+                assert type(scalar) is float
+                _assert_term(scalar, expected)
+                _assert_term(values[row, column], expected)
+                assert values[row, column] == scalar
+    for value, original in zip(inputs, original_inputs, strict=True):
+        np.testing.assert_array_equal(value, original)

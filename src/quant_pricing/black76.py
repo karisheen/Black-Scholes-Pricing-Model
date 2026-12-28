@@ -9,6 +9,7 @@ limit is D times intrinsic, not a rate reconstructed from -log(D)/T.
 from __future__ import annotations
 
 import math
+from sys import float_info
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -80,14 +81,41 @@ def _bounds(
     with np.errstate(over="ignore", under="ignore"):
         discounted_forward = d * f
         discounted_strike = d * k
-    if np.any(~np.isfinite(discounted_forward)) or np.any(
-        ~np.isfinite(discounted_strike)
-    ):
-        raise InputValidationError("discounted forward or strike exceeds float range")
+    at_maximum = False
+    for discounted in (discounted_forward, discounted_strike):
+        largest = np.max(discounted, initial=0.0)
+        if not math.isfinite(largest):
+            raise InputValidationError(
+                "discounted forward or strike exceeds float range"
+            )
+        if largest == float_info.max:
+            at_maximum = True
     with np.errstate(under="ignore"):
-        lower = d * np.maximum(f - k if call else k - f, 0.0)
+        lower = np.asarray(d * np.maximum(f - k if call else k - f, 0.0))
+    if at_maximum:
+        from fractions import Fraction
+
+        # A product above the largest float can round down to it. On these
+        # lanes, also avoid rounding the asset difference before discounting.
+        boundary_indices = np.flatnonzero(
+            (discounted_forward == float_info.max)
+            | (discounted_strike == float_info.max)
+        )
+        maximum = Fraction.from_float(float_info.max)
+        for index in boundary_indices:
+            discount = Fraction.from_float(float(d.flat[index]))
+            exact_forward = Fraction.from_float(float(f.flat[index])) * discount
+            exact_strike = Fraction.from_float(float(k.flat[index])) * discount
+            if exact_forward > maximum or exact_strike > maximum:
+                raise InputValidationError(
+                    "discounted forward or strike exceeds float range"
+                )
+            intrinsic = (
+                exact_forward - exact_strike if call else exact_strike - exact_forward
+            )
+            lower.flat[index] = float(intrinsic) if intrinsic > 0 else 0.0
     upper = discounted_forward if call else discounted_strike
-    return np.asarray(lower), np.asarray(upper)
+    return lower, np.asarray(upper)
 
 
 def price_bounds(
@@ -210,7 +238,9 @@ def implied_volatility(
         raise NoArbitrageError(
             f"price {target:g} is outside bounds [{lower:g}, {upper:g}]"
         )
-    if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
+    # Only the lower gap becomes a solver residual. An overflowing positive
+    # upper gap is harmless when the finite target qualifies at the lower bound.
+    if not math.isfinite(lower_gap):
         raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
 
     low = high = 0.0
@@ -248,12 +278,14 @@ def implied_volatility(
         )
     if not math.isfinite(tolerance):
         raise ImpliedVolatilityError("nonfinite implied-volatility price tolerance")
-    if -lower_gap <= max(tolerance, bound_tolerance):
-        return result(0.0, lower, 0, "lower_bound")
-    if upper_gap <= bound_tolerance:
+    # Upper proximity takes precedence over a loose solve tolerance, except
+    # where the financial bound allowances also identify the lower endpoint.
+    if upper_gap <= bound_tolerance and -lower_gap > bound_tolerance:
         raise ImpliedVolatilityError(
             "price at upper bound requires infinite volatility"
         )
+    if -lower_gap <= max(tolerance, bound_tolerance):
+        return result(0.0, lower, 0, "lower_bound")
     kernel = None
     if _scalar_lognormal_domain(f, k, t) and 1e-100 <= d <= 1e100:
         log_f = np.log(np.float64(f))

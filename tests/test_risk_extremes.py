@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from functools import cache
+from io import StringIO
 
 import numpy as np
 import pytest
@@ -68,6 +69,222 @@ def _rho_reference(kind, inputs):
             d2 = distance / width - width / 2
             weight = _normal(sign * d2, 450, cdf=True)
         return sign * time * strike * (-rate * time).exp() * weight
+
+
+def _rho_boundary_inputs(case, volatility):
+    offset = -(2.0**-47) if case == "below" else 2.0**-47
+    amount = 2.0**512 * (1.0 + offset)
+    spot = amount if case == "weighted" else 1.5 * amount
+    return (spot, amount, amount, 0.0, volatility, 0.0)
+
+
+def _theta_boundary_inputs(kind, volatility, fraction=1.0):
+    money = fraction * math.ldexp(1.0 - 640 * 2.0**-53, 1024)
+    carry = -576 * 2.0**-53
+    if kind == "call":
+        return (money, 1.0, 1.0, 0.0, volatility, carry)
+    return (1.0, money, 1.0, carry, volatility, 0.0)
+
+
+@cache
+def _theta_boundary_reference(kind, inputs):
+    with localcontext(Context(prec=100)):
+        spot, strike, time, rate, volatility, dividend = map(Decimal.from_float, inputs)
+        money, carry = (spot, dividend) if kind == "call" else (strike, rate)
+        discounted = money * (-carry * time).exp()
+        assert discounted < Decimal.from_float(float.fromhex("0x1.fffffffffffffp+1023"))
+        expected = carry * discounted
+        if volatility:
+            width = volatility * time.sqrt()
+            distance = (spot / strike).ln() + (rate - dividend) * time
+            first, second = distance / width + width / 2, distance / width - width / 2
+            sign = 1 if kind == "call" else -1
+            assert min(sign * first, sign * second) > 100
+            # Mills' inequality bounds the omitted exercise tail; phi(d) is
+            # below exp(-5000) for both distances. This also bounds diffusion,
+            # without pretending that the positive-volatility CDF equals one.
+            density_bound = Decimal(-5000).exp()
+            error_bound = abs(expected) * density_bound / 100 + spot * (
+                -dividend * time
+            ).exp() * density_bound * volatility / (2 * time.sqrt())
+            assert error_bound < abs(expected) * Decimal("1e-100")
+        return expected
+
+
+def _assert_boundary_result(consumer, kind, inputs, name, expected):
+    if expected.is_infinite() and consumer is advanced_greeks:
+        with pytest.raises(InputValidationError):
+            consumer(kind, *inputs)
+        return
+    result = consumer(kind, *inputs)
+    if consumer is value_and_greeks:
+        assert math.isfinite(result.price)
+        result = result.greeks
+    elif consumer is advanced_greeks:
+        assert math.isfinite(result.price)
+    actual = getattr(result, name)
+    if expected.is_infinite():
+        assert actual == math.inf
+    else:
+        _assert_risk(actual, expected, name)
+
+
+@pytest.mark.parametrize("volatility", (0.0, 2.0**-262))
+@pytest.mark.parametrize("case", ("overflow", "below", "weighted"))
+def test_rho_binary64_boundary_uses_exact_product_and_probability(case, volatility):
+    inputs = _rho_boundary_inputs(case, volatility)
+    expected = _rho_reference("call", inputs)
+    with localcontext(Context(prec=450)):
+        maximum = Decimal.from_float(float.fromhex("0x1.fffffffffffffp+1023"))
+        scale = Decimal.from_float(inputs[1]) * Decimal.from_float(inputs[2])
+        if volatility:
+            probability = expected / scale
+            assert 0 < probability < 1
+            if case == "weighted":
+                assert Decimal("0.49") < probability < Decimal("0.5")
+        if case == "overflow":
+            excess_ulps = (expected - maximum) / Decimal.from_float(
+                math.ulp(float(maximum))
+            )
+            assert 129 <= excess_ulps < 130
+            expected = Decimal("Infinity")
+        else:
+            assert 0 < expected < maximum
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS:
+            if volatility == 0.0 and consumer is advanced_greeks:
+                continue
+            _assert_boundary_result(consumer, "call", inputs, "rho", expected)
+
+
+def test_rho_boundary_mixed_broadcast_keeps_finite_and_overflow_lanes():
+    cases = ("overflow", "below", "weighted")
+    columns = tuple(
+        np.array([_rho_boundary_inputs(case, 0.0)[index] for case in cases])[None, :]
+        for index in range(6)
+    )
+    inputs = list(columns)
+    inputs[4] = np.array([[0.0], [2.0**-262]])
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS[:2]:
+            actual = _risks(consumer, "call", inputs)
+            assert actual.rho.shape == (2, 3)
+            for row, volatility in enumerate((0.0, 2.0**-262)):
+                for column, case in enumerate(cases):
+                    lane = _rho_boundary_inputs(case, volatility)
+                    if case == "overflow":
+                        assert actual.rho[row, column] == math.inf
+                    else:
+                        _assert_risk(
+                            actual.rho[row, column], _rho_reference("call", lane), "rho"
+                        )
+                    assert actual.rho[row, column] == _risks(consumer, "call", lane).rho
+
+
+@pytest.mark.parametrize("kind", ("call", "put"))
+@pytest.mark.parametrize("volatility", (0.0, 0.25))
+def test_theta_near_maximum_discounted_asset_remains_finite(kind, volatility):
+    inputs = _theta_boundary_inputs(kind, volatility)
+    expected = _theta_boundary_reference(kind, inputs)
+    assert Decimal("-1.150e295") < expected < Decimal("-1.149e295")
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS:
+            if volatility == 0.0 and consumer is advanced_greeks:
+                with pytest.raises(InputValidationError):
+                    consumer(kind, *inputs)
+            else:
+                _assert_boundary_result(consumer, kind, inputs, "theta", expected)
+
+
+@pytest.mark.parametrize("kind", ("call", "put"))
+def test_theta_boundary_mixed_broadcast_preserves_finite_control(kind):
+    columns = tuple(
+        np.array(
+            [
+                _theta_boundary_inputs(kind, 0.0, fraction)[index]
+                for fraction in (1.0, 0.5)
+            ]
+        )[None, :]
+        for index in range(6)
+    )
+    inputs = list(columns)
+    inputs[4] = np.array([[0.0], [0.25]])
+    with np.errstate(all="ignore"):
+        for consumer in _CONSUMERS[:2]:
+            actual = _risks(consumer, kind, inputs)
+            assert actual.theta.shape == (2, 2)
+            for row, volatility in enumerate((0.0, 0.25)):
+                for column, fraction in enumerate((1.0, 0.5)):
+                    lane = _theta_boundary_inputs(kind, volatility, fraction)
+                    _assert_risk(
+                        actual.theta[row, column],
+                        _theta_boundary_reference(kind, lane),
+                        "theta",
+                    )
+                    assert (
+                        actual.theta[row, column] == _risks(consumer, kind, lane).theta
+                    )
+
+
+@pytest.mark.parametrize(
+    "consumer,deterministic",
+    (
+        (greeks, True),
+        (value_and_greeks, True),
+        (greeks, False),
+        (value_and_greeks, False),
+        (advanced_greeks, False),
+    ),
+)
+@pytest.mark.parametrize(
+    "case", ("rho-overflow", "rho-below", "rho-weighted", "theta-call", "theta-put")
+)
+def test_risk_boundary_repairs_keep_caller_overflow_observers(
+    consumer, deterministic, case
+):
+    if case.startswith("rho-"):
+        kind, name = "call", "rho"
+        inputs = _rho_boundary_inputs(
+            case.removeprefix("rho-"), 0.0 if deterministic else 2.0**-262
+        )
+        expected = (
+            Decimal("Infinity")
+            if case == "rho-overflow"
+            else _rho_reference(kind, inputs)
+        )
+    else:
+        kind, name = case.removeprefix("theta-"), "theta"
+        inputs = _theta_boundary_inputs(kind, 0.0 if deterministic else 0.25)
+        expected = _theta_boundary_reference(kind, inputs)
+    # These finite original-input products must not acquire an overflow from
+    # exponentiating their rounded monetary logs. Underflow remains allowed.
+    if case == "rho-below" or name == "theta":
+        with np.errstate(all="ignore", over="raise"):
+            _assert_boundary_result(consumer, kind, inputs, name, expected)
+        return
+    original_handler, original_policy = np.geterrcall(), np.geterr()
+    with np.errstate(all="ignore", over="raise"), pytest.raises(FloatingPointError):
+        consumer(kind, *inputs)
+    with (
+        np.errstate(all="ignore", over="warn"),
+        pytest.warns(RuntimeWarning, match="overflow"),
+    ):
+        _assert_boundary_result(consumer, kind, inputs, name, expected)
+    events = []
+    try:
+        np.seterrcall(lambda message, status: events.append((message, status)))
+        with np.errstate(all="ignore", over="call"):
+            _assert_boundary_result(consumer, kind, inputs, name, expected)
+        assert any(status & 2 for _, status in events)
+        log = StringIO()
+        np.seterrcall(log)
+        with np.errstate(all="ignore", over="log"):
+            _assert_boundary_result(consumer, kind, inputs, name, expected)
+        assert "overflow" in log.getvalue()
+    finally:
+        np.seterrcall(original_handler)
+    assert np.geterr() == original_policy
+    assert np.geterrcall() is original_handler
 
 
 @pytest.mark.parametrize("kind", ("call", "put"))

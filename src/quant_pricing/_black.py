@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
+from math import isfinite, sqrt
 from typing import Any, TypeAlias, overload
 
 import numpy as np
@@ -52,6 +53,29 @@ def _finish(value: FloatArray, like: _Float) -> _Float:
     return value if isinstance(like, np.ndarray) else np.float64(value.item())
 
 
+def _wide_atm_terms(
+    rate: FloatArray,
+    dividend_yield: FloatArray,
+    time: FloatArray,
+    volatility: FloatArray,
+) -> tuple[FloatArray, FloatArray] | None:
+    """Recompute moderately cancelling equal-asset terms from original inputs.
+
+    Callers select widths in [1e-100, 1e100] and root fractions above 2**-8.
+    Severe cancellation still needs the exact dyadic precision path.
+    """
+    if not _HAS_EXTENDED:
+        return None
+    carry = rate.astype(np.longdouble) - dividend_yield.astype(np.longdouble)
+    sigma = volatility.astype(np.longdouble)
+    half_variance = sigma * sigma * 0.5
+    root_time = np.sqrt(time.astype(np.longdouble))
+    return (
+        np.asarray((carry + half_variance) * root_time / sigma, dtype=np.float64),
+        np.asarray((carry - half_variance) * root_time / sigma, dtype=np.float64),
+    )
+
+
 def precise_standardized(
     spot: float,
     strike: float,
@@ -61,6 +85,30 @@ def precise_standardized(
     dividend_yield: float,
 ) -> tuple[float, float]:
     """Recover near-root or tiny-width geometry from finite original inputs."""
+    if _HAS_EXTENDED and spot == strike:
+        # Python arithmetic selects the tier without reporting a second set of
+        # NumPy width/carry events. Match the ordinary equal-asset geometry.
+        scalar_time = float(time)
+        scalar_sigma = float(volatility)
+        scalar_width = scalar_sigma * sqrt(scalar_time)
+        if 1e-100 <= scalar_width <= 1e100:
+            scalar_rate = float(rate)
+            scalar_yield = float(dividend_yield)
+            scalar_carry = (scalar_rate - scalar_yield) * scalar_time
+            if not isfinite(scalar_carry):
+                scalar_carry = scalar_rate * scalar_time - scalar_yield * scalar_time
+            scaled = scalar_carry / scalar_width
+            half_width = 0.5 * scalar_width
+            distance = min(abs(scaled + half_width), abs(scaled - half_width))
+            if scalar_width * 2.0**-8 < distance <= scalar_width * _ATM_ROOT_FRACTION:
+                wide = _wide_atm_terms(
+                    np.asarray(rate),
+                    np.asarray(dividend_yield),
+                    np.asarray(time),
+                    np.asarray(volatility),
+                )
+                if wide is not None:
+                    return float(wide[0]), float(wide[1])
     # Combine the original dyadics exactly before rounding: drift and variance
     # can cancel while a dividend survives far below either term's precision.
     carry = Fraction.from_float(rate) - Fraction.from_float(dividend_yield)
@@ -586,6 +634,26 @@ def _scalar_time_value(
     )
 
 
+def _bounded_add(
+    lower: FloatArray, time_value: FloatArray, upper: FloatArray
+) -> FloatArray:
+    """Add time value without crossing finite monetary headroom."""
+    risky = upper > 0.5 * _FLOAT_INFO.max
+    if np.any(risky):
+        high = upper[risky]
+        low = lower[risky]
+        headroom = high - low
+        # FastTwoSum for high + (-low), where high >= low >= 0. Its
+        # residual identifies upward rounding of the available headroom.
+        # Round that difference down before adding, not after an overflow.
+        residual = (high - headroom) - low
+        rounded_up = residual < 0.0
+        if np.any(rounded_up):
+            headroom[rounded_up] = np.nextafter(headroom[rounded_up], 0.0)
+        time_value[risky] = np.minimum(time_value[risky], headroom)
+    return np.asarray(lower + time_value)
+
+
 def _regular_price(
     call: bool,
     log_asset: FloatArray,
@@ -610,7 +678,12 @@ def _regular_price(
         lower = (
             _intrinsic(call, log_asset, log_strike, x) if bounds is None else bounds[0]
         )
-        return np.asarray(lower + _time_value(log_asset, log_strike, x, width))
+        time_value = _time_value(log_asset, log_strike, x, width)
+        return (
+            np.asarray(lower + time_value)
+            if bounds is None
+            else _bounded_add(lower, time_value, bounds[1])
+        )
     saturated = (first >= 6.0) & (second <= -6.0)
     result = np.empty_like(width)
     remaining = ~saturated
@@ -620,8 +693,13 @@ def _regular_price(
             if bounds is None
             else bounds[0][remaining]
         )
-        result[remaining] = lower + _time_value(
+        time_value = _time_value(
             log_asset[remaining], log_strike[remaining], x[remaining], width[remaining]
+        )
+        result[remaining] = (
+            lower + time_value
+            if bounds is None
+            else _bounded_add(lower, time_value, bounds[1][remaining])
         )
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         # Both complements are small. Scale each density before multiplying
@@ -755,9 +833,12 @@ def black_price(
                 scalar_asset, scalar_strike, scalar_x, scalar_width
             )
             if bounds is not None:
-                scalar_price = np.minimum(
-                    np.maximum(scalar_price, bounds[0]), bounds[1]
-                )
+                # This scale cannot overflow. Avoid two scalar ufunc calls;
+                # comparisons leave NaN prices alone and ties take bound zeros.
+                if scalar_price <= bounds[0]:
+                    scalar_price = bounds[0]
+                if scalar_price >= bounds[1] or bounds[1] != bounds[1]:
+                    scalar_price = bounds[1]
             return (
                 np.asarray(scalar_price)
                 if isinstance(log_asset, np.ndarray)

@@ -20,6 +20,7 @@ from scipy.special import ndtr
 
 from quant_pricing._black import (
     _ATM_ROOT_FRACTION,
+    _wide_atm_terms,
     black_price,
     log_forward,
     precise_standardized,
@@ -167,8 +168,10 @@ def _to_public(array: FloatArray) -> NumericResult:
 
 
 def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
-    log_spot = np.log(inputs.spot) - inputs.dividend_yield * inputs.time_to_expiry
-    log_strike = np.log(inputs.strike) - inputs.rate * inputs.time_to_expiry
+    log_spot = np.asarray(
+        np.log(inputs.spot) - inputs.dividend_yield * inputs.time_to_expiry
+    )
+    log_strike = np.asarray(np.log(inputs.strike) - inputs.rate * inputs.time_to_expiry)
     for name, value, rate, logarithm in (
         ("spot", inputs.spot, inputs.dividend_yield, log_spot),
         ("strike", inputs.strike, inputs.rate, log_strike),
@@ -186,7 +189,11 @@ def _log_discounted_assets(inputs: _Inputs) -> tuple[FloatArray, FloatArray]:
                 raise InputValidationError(
                     f"discounted {name} exceeds float range"
                 ) from error
-    return np.asarray(log_spot), np.asarray(log_strike)
+            # Original-input validation above distinguishes genuine overflow
+            # from a rounded log one step above the limit. Do not let that
+            # rounding create an overflow in Greeks or observer replay.
+            np.minimum(logarithm, _LOG_FLOAT_MAX, out=logarithm)
+    return log_spot, log_strike
 
 
 def _discounted_value(
@@ -416,6 +423,29 @@ def _repair_standardized(
         )
     if np.any(repair):
         first, second = first.copy(), second.copy()
+        if width.size > 1:
+            with np.errstate(under="ignore", invalid="ignore"):
+                moderate = (
+                    repair
+                    & (inputs.spot == inputs.strike)
+                    & (inputs.rate != inputs.dividend_yield)
+                    & (width >= 1e-100)
+                    & (width <= 1e100)
+                    & (root_distance > width * 2.0**-8)
+                    & (root_distance <= width * _ATM_ROOT_FRACTION)
+                )
+            if np.any(moderate):
+                wide_terms = _wide_atm_terms(
+                    inputs.rate[moderate],
+                    inputs.dividend_yield[moderate],
+                    inputs.time_to_expiry[moderate],
+                    inputs.volatility[moderate],
+                )
+                if wide_terms is not None:
+                    first[moderate], second[moderate] = wide_terms
+                    repair &= ~moderate
+        # Singletons retain the scalar precision helper. Severe/tiny lanes and
+        # platforms without extended arithmetic retain original-input dyadics.
         for index in np.flatnonzero(repair):
             first.flat[index], second.flat[index] = precise_standardized(
                 float(inputs.spot.flat[index]),
@@ -592,6 +622,9 @@ def _repair_rho(
     probability: FloatArray,
     active: NDArray[np.bool_],
     argument: FloatArray | None = None,
+    *,
+    strike: FloatArray,
+    rate: FloatArray,
 ) -> FloatArray:
     """Recover only Rho scales lost by its already-observed direct products."""
     tiny = np.finfo(np.float64).tiny
@@ -631,12 +664,46 @@ def _repair_rho(
                 tail = selected < -35.0
                 if np.any(tail):
                     log_probability[tail] = special.log_ndtr(selected[tail])
-            replacement = np.copysign(
-                np.exp(log_strike[repair] + np.log(time[repair]) + log_probability),
-                probability[repair],
-            )
+            exponent = log_strike[repair] + np.log(time[repair]) + log_probability
+            replacement = np.copysign(np.exp(exponent), probability[repair])
+            near_limit = np.abs(exponent - _LOG_FLOAT_MAX) <= 1e-12
+        if np.any(near_limit):
+            # A rounded log can conceal a truly out-of-range product or reject
+            # a recoverable neighbor. Resolve only this thin band from the
+            # original factors, after all direct products and CDF diagnostics.
+            repaired_indices = np.flatnonzero(repair)
+            with localcontext(
+                Context(
+                    prec=80,
+                    rounding=ROUND_HALF_EVEN,
+                    Emin=-999999,
+                    Emax=999999,
+                    capitals=1,
+                    clamp=0,
+                    flags=[],
+                    traps=[],
+                )
+            ):
+                maximum = Decimal.from_float(float(np.finfo(np.float64).max))
+                for offset in np.flatnonzero(near_limit):
+                    index = repaired_indices[offset]
+                    expiry = Decimal.from_float(float(time.flat[index]))
+                    money = Decimal.from_float(float(strike.flat[index]))
+                    power = Decimal.from_float(float(rate.flat[index])) * expiry
+                    weight = Decimal.from_float(abs(float(probability.flat[index])))
+                    if weight == 0:
+                        weight = Decimal.from_float(
+                            float(log_probability[offset])
+                        ).exp()
+                    amount = money * expiry * (-power).exp() * weight
+                    replacement[offset] = math.copysign(
+                        math.inf if amount > maximum else float(amount),
+                        float(probability.flat[index]),
+                    )
         value = np.asarray(value)
-        value[repair] = np.where(np.isfinite(replacement), replacement, value[repair])
+        value[repair] = np.where(
+            np.isfinite(replacement) | near_limit, replacement, value[repair]
+        )
     return value
 
 
@@ -952,6 +1019,8 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             rho_scale,
             deterministic_weight,
             deterministic,
+            strike=inputs.strike,
+            rate=inputs.rate,
         )
     theta_value = np.asarray(deterministic_weight * (asset_carry - strike_carry))
     conditioned = (
@@ -1043,6 +1112,8 @@ def _greeks_from_inputs(kind: OptionType, inputs: _Inputs) -> Greeks:
             rho_probability,
             regular,
             second_argument,
+            strike=inputs.strike,
+            rate=inputs.rate,
         )
         # Retain the two theta CDF evaluations: SciPy error reporting is part
         # of the public arithmetic, including when a carry coefficient is zero.

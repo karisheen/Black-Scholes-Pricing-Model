@@ -411,3 +411,169 @@ def test_true_discounted_amount_overflow_is_rejected(model, kind, marginal):
             _price(model, kind, market, sigma)
     with pytest.raises(spot.InputValidationError):
         _api(model).implied_volatility(kind, 1.0, *market)
+
+
+@_KINDS
+@pytest.mark.parametrize(
+    ("asset", "strike", "discount", "sigma"),
+    [
+        (6361.0, 23.0 * 2.0**-44, sys.float_info.max / 6361.0, sigma)
+        for sigma in (12.0, 15.5, 20.0)
+    ]
+    + [
+        (
+            1.0 + 2.0**-51,
+            11.0 * 2.0**-55,
+            math.ldexp(1.0 - 5.0 * 2.0**-53, 1024),
+            16.0,
+        )
+    ],
+)
+def test_forward_maximum_upper_keeps_finite_complement_prices(
+    kind, asset, strike, discount, sigma
+):
+    if kind == "put":
+        asset, strike = strike, asset
+    market = _market("forward", asset, strike, time=1.0, carry=discount)
+    maximum = Fraction.from_float(sys.float_info.max)
+    step = Fraction.from_float(math.ulp(sys.float_info.max))
+    asset_leg = Fraction.from_float(asset) * Fraction.from_float(discount)
+    strike_leg = Fraction.from_float(strike) * Fraction.from_float(discount)
+    assert 0 < asset_leg <= maximum
+    assert 0 < strike_leg <= maximum
+    expected_bounds = _reference_bounds("forward", kind, market)
+    assert expected_bounds[1] == sys.float_info.max
+
+    # Complementary normal tails avoid subtracting nearly equal CDFs.
+    # Exact rational legs distinguish a legitimate maximum from true overflow.
+    with localcontext(Context(prec=160)) as context:
+        a = Decimal(asset_leg.numerator) / Decimal(asset_leg.denominator)
+        b = Decimal(strike_leg.numerator) / Decimal(strike_leg.denominator)
+        width = Decimal.from_float(sigma)
+        first = (a / b).ln() / width + width / 2
+        second = first - width
+        if kind == "call":
+            reference = a - a * _normal(-first, context.prec, cdf=True)
+            reference -= b * _normal(second, context.prec, cdf=True)
+        else:
+            reference = b - b * _normal(second, context.prec, cdf=True)
+            reference -= a * _normal(-first, context.prec, cdf=True)
+    assert 0 <= maximum - Fraction(reference) <= 4 * step
+
+    columns = (
+        np.array([1.0, asset]),
+        np.array([1.0, strike]),
+        1.0,
+        np.array([1.0, discount]),
+    )
+    with np.errstate(over="raise", invalid="raise"):
+        scalar_bounds = black76.price_bounds(kind, *market)
+        array_bounds = black76.price_bounds(kind, *columns)
+        scalar = black76.price(kind, *market, sigma)
+        array = black76.price(kind, *columns, sigma)
+    assert scalar_bounds == expected_bounds
+    for actual, expected in zip(array_bounds, expected_bounds, strict=True):
+        assert isinstance(actual, np.ndarray)
+        assert actual[1] == expected
+    assert isinstance(array, np.ndarray)
+    assert np.all(np.isfinite(array))
+    assert np.all(array_bounds[0] <= array)
+    assert np.all(array <= array_bounds[1])
+    assert scalar_bounds[0] <= scalar <= scalar_bounds[1]
+    _assert_money(scalar, float(reference), ulps=4)
+    _assert_money(float(array[1]), float(reference), ulps=4)
+
+
+@_KINDS
+@pytest.mark.parametrize("overflow_leg", ("upper", "inactive"))
+def test_forward_exact_above_maximum_products_reject_even_when_rounded_finite(
+    kind, overflow_leg
+):
+    a = 2.0**-27 + 300.0 * 2.0**-52
+    asset = 1.0 + a
+    discount = math.ldexp(2.0 - 2.0 * a, 1023)
+    maximum = Fraction.from_float(sys.float_info.max)
+    product = Fraction.from_float(asset) * Fraction.from_float(discount)
+    assert product > maximum
+    assert float(product) == sys.float_info.max
+
+    for larger, factor, invalid in (
+        (asset, discount, True),
+        (math.nextafter(asset, 0.0), discount, False),
+        (asset, math.nextafter(discount, 0.0), False),
+    ):
+        exact_product = Fraction.from_float(larger) * Fraction.from_float(factor)
+        assert (exact_product > maximum) == invalid
+        forward, strike = larger, 1.0
+        if (kind == "put") == (overflow_leg == "upper"):
+            forward, strike = strike, forward
+        market = _market("forward", forward, strike, time=1.0, carry=factor)
+        columns = (
+            np.array([1.0, forward]),
+            np.array([1.0, strike]),
+            1.0,
+            np.array([1.0, factor]),
+        )
+        with np.errstate(over="raise", invalid="raise"):
+            if invalid:
+                for inputs in (market, columns):
+                    with pytest.raises(spot.InputValidationError):
+                        black76.price_bounds(kind, *inputs)
+                    for sigma in (0.0, 0.375, 64.0):
+                        with pytest.raises(spot.InputValidationError):
+                            black76.price(kind, *inputs, sigma)
+                with pytest.raises(spot.InputValidationError):
+                    black76.implied_volatility(kind, 1.0, *market)
+            else:
+                expected_bounds = _reference_bounds("forward", kind, market)
+                assert black76.price_bounds(kind, *market) == expected_bounds
+                lower, upper = black76.price_bounds(kind, *columns)
+                assert isinstance(lower, np.ndarray)
+                assert isinstance(upper, np.ndarray)
+                assert (lower[1], upper[1]) == expected_bounds
+                for sigma in (0.0, 0.375, 64.0):
+                    scalar = black76.price(kind, *market, sigma)
+                    array = black76.price(kind, *columns, sigma)
+                    assert expected_bounds[0] <= scalar <= expected_bounds[1]
+                    assert np.all(np.isfinite(array))
+                    assert np.all(lower <= array)
+                    assert np.all(array <= upper)
+                result = black76.implied_volatility(kind, expected_bounds[0], *market)
+                _assert_solution("forward", kind, market, expected_bounds[0], result)
+                assert result.termination_reason == "lower_bound"
+
+
+@_MODELS
+@_KINDS
+@pytest.mark.parametrize("distance", (1, 32, 33))
+def test_maximum_atm_negative_neighbors_keep_the_lower_bound_margin(
+    model, kind, distance
+):
+    maximum = sys.float_info.max
+    market = _market(model, maximum, maximum, time=1.0)
+    target = float(-distance * Fraction.from_float(math.ulp(maximum)))
+    with np.errstate(over="raise", invalid="raise"):
+        assert _api(model).price_bounds(kind, *market) == (0.0, maximum)
+        if distance == 33:
+            with pytest.raises(spot.NoArbitrageError):
+                _api(model).implied_volatility(kind, target, *market)
+        else:
+            result = _api(model).implied_volatility(kind, target, *market)
+            _assert_solution(model, kind, market, target, result)
+            assert result.termination_reason == "lower_bound"
+
+
+@_MODELS
+@_KINDS
+def test_distinct_upper_bound_precedes_large_relative_lower_tolerance(model, kind):
+    market = _market(model, 1.0, 1.0, time=1.0)
+    target = math.nextafter(1.0, 0.0)
+    with pytest.raises(spot.ImpliedVolatilityError, match="infinite"):
+        _api(model).implied_volatility(
+            kind, target, *market, relative_price_tolerance=2.0
+        )
+    result = _api(model).implied_volatility(
+        kind, 0.0, *market, relative_price_tolerance=2.0
+    )
+    _assert_solution(model, kind, market, 0.0, result, relative=2.0)
+    assert result.termination_reason == "lower_bound"
