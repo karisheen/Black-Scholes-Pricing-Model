@@ -238,19 +238,28 @@ def test_numpy_underflow_callback_revalidates_mutated_spot(shape):
         diagnostics = []
 
         def observer(error, flag):
-            diagnostics.append((error, flag))
+            diagnostics.append(("callback", error, flag))
             args[0][...] = -1.0
+
+        def warning_observer(message, category, filename, lineno, file=None, line=None):
+            diagnostics.append(("warning", category, str(message)))
 
         previous = np.geterrcall()
         np.seterrcall(observer)
         try:
             with (
+                warnings.catch_warnings(),
                 np.errstate(divide="warn", over="warn", under="call", invalid="warn"),
                 special.errstate(all="ignore", memory="raise"),
             ):
+                warnings.simplefilter("always")
+                warnings.showwarning = warning_observer
                 if function is None:
                     price("call", *args)
-                    assert any(error == "underflow" for error, _ in diagnostics)
+                    assert any(
+                        channel == "callback" and error == "underflow"
+                        for channel, error, _ in diagnostics
+                    )
                     assert np.all(args[0] == -1.0)
                 with pytest.raises(
                     InputValidationError, match=r"^spot must be strictly positive$"
@@ -261,7 +270,19 @@ def test_numpy_underflow_callback_revalidates_mutated_spot(shape):
                         function("call", *args)
         finally:
             np.seterrcall(previous)
-        assert any(error == "underflow" for error, _ in diagnostics)
+        warning_count = 0
+        for channel, category, message in diagnostics:
+            if channel == "warning":
+                assert (category, message) == (
+                    RuntimeWarning,
+                    "invalid value encountered in log",
+                )
+                warning_count += 1
+        assert warning_count == 2
+        assert any(
+            channel == "callback" and error == "underflow"
+            for channel, error, _ in diagnostics
+        )
         assert np.all(args[0] == -1.0)
         return (
             type(caught.value),
