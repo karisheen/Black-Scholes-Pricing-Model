@@ -23,7 +23,11 @@ from typing import Protocol, TypeAlias
 
 import numpy as np
 
-from quant_pricing._black import log_forward, precise_standardized
+from quant_pricing._black import (
+    _ATM_ROOT_FRACTION,
+    log_forward,
+    precise_standardized,
+)
 from quant_pricing.black_scholes import OptionType, value_and_greeks
 from quant_pricing.conventions import utc_timestamp, year_fraction
 from quant_pricing.exceptions import InputValidationError
@@ -103,6 +107,29 @@ def _density_product(
     return ldexp(mantissa, exponent)
 
 
+def _density_ratio(
+    density: tuple[float, int],
+    ratio: Fraction,
+    *numerators: float,
+    denominators: tuple[float, ...] = (),
+) -> float:
+    """Apply an exact ratio without rounding its scale into binary64 first."""
+    numerator, denominator = ratio.numerator, ratio.denominator
+    if numerator == 0:
+        return 0.0
+    power = numerator.bit_length() - denominator.bit_length()
+    fraction = (
+        numerator / (denominator << power)
+        if power >= 0
+        else (numerator << -power) / denominator
+    )
+    return _density_product(
+        (density[0] * fraction, density[1] + power),
+        *numerators,
+        denominators=denominators,
+    )
+
+
 def advanced_greeks(
     option_type: OptionType | str,
     spot: float,
@@ -154,7 +181,8 @@ def advanced_greeks(
         d1 = x / width + 0.5 * width
         d2 = x / width - 0.5 * width
         if isfinite(width) and (
-            min(abs(d1), abs(d2)) <= width * 2.0**-12
+            min(abs(d1), abs(d2))
+            <= width * (_ATM_ROOT_FRACTION if spot == strike else 2.0**-12)
             or width < 2.0**-1022
             or (spot == strike and rate != dividend_yield and abs(x) < 2.0**-1022)
         ):
@@ -169,6 +197,54 @@ def advanced_greeks(
             # lift this discounted density into the subnormal range.
             vanna = volga = speed = color = 0.0
             charm = dividend_yield * float(base.delta)
+        elif spot == strike and (
+            width < 2.0**-1022 or min(abs(d1), abs(d2)) < 2.0**-1021
+        ):
+            # At ATM, d1=(c+sigma²/2)*sqrt(T)/sigma and H=d1/2.
+            # A positive subnormal width or standardized drift may already
+            # have lost most of its bits. Cancel analytic ratios before
+            # rounding instead of dividing rounded geometry. Exact dyadic
+            # drifts retain unequal carry and true zeros at either drift root.
+            density = _scaled_density(log_density)
+            sigma = Fraction.from_float(volatility)
+            variance = sigma * sigma
+            expiry = Fraction.from_float(time_to_expiry)
+            yield_ = Fraction.from_float(dividend_yield)
+            exact_carry = Fraction.from_float(rate) - yield_
+            upper = exact_carry + variance / 2
+            lower = exact_carry - variance / 2
+            vanna = _density_ratio(density, -lower / variance, root_time)
+            volga = _density_ratio(
+                density,
+                upper * lower / (variance * sigma),
+                spot,
+                time_to_expiry,
+                root_time,
+            )
+            charm = fsum(
+                (
+                    dividend_yield * float(base.delta),
+                    _density_ratio(
+                        density,
+                        -upper / (2 * sigma),
+                        denominators=(root_time,),
+                    ),
+                )
+            )
+            speed = _density_ratio(
+                density,
+                -(variance + upper) / (variance * sigma),
+                denominators=(spot, spot, root_time),
+            )
+            color = _density_ratio(
+                density,
+                (
+                    yield_ * expiry
+                    + Fraction(1, 2)
+                    + upper * upper * expiry / (2 * variance)
+                ),
+                denominators=(spot, volatility, root_time, time_to_expiry),
+            )
         else:
             density = _scaled_density(log_density)
             # This is T*d1_time, without subtracting the volatility drift twice.
@@ -183,7 +259,27 @@ def advanced_greeks(
                     if isfinite(carry_rate)
                     else rate * time_to_expiry - dividend_yield * time_to_expiry
                 )
-                time_factor = fsum((carry / width, -0.5 * d2))
+                carry_distance = carry / width
+                half_d2 = 0.5 * d2
+                time_factor = fsum((carry_distance, -half_d2))
+                if (
+                    abs(time_factor)
+                    <= max(abs(carry_distance), abs(half_d2)) * 2.0**-12
+                ):
+                    # H=(b-a)/(2w), a=log(S/K), b=(r-q+sigma²/2)T.
+                    # Reversing S and K lets the conditioned drift helper
+                    # resolve this numerator without rounded cancellation.
+                    time_factor = (
+                        0.5
+                        * precise_standardized(
+                            strike,
+                            spot,
+                            time_to_expiry,
+                            rate,
+                            volatility,
+                            dividend_yield,
+                        )[0]
+                    )
             vanna = _density_product(density, -d2, denominators=(volatility,))
             volga = _density_product(
                 density,

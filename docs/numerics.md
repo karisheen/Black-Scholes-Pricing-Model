@@ -16,6 +16,18 @@ Call bounds are $\max(A-B,0)\le C\le A$; put bounds are
 $\max(B-A,0)\le P\le B$. At positive maturity the upper bound is the
 infinite-volatility limit, not a finite IV quote.
 
+Bounds use stable forms of these exact identities, not subtraction of rounded
+asset logs. Unit discounts preserve original monetary inputs; equal spot carry
+discounts the original intrinsic difference, and unequal carry uses
+`expm1` with the conditioned $x$. Black-76 multiplies the supplied $D$ directly.
+Prices, combined valuation, and solve-local IV use the same monetary bounds.
+Exponent-sensitive spot discounts receive isolated higher-precision
+re-evaluation from original inputs. Rare Black-76 products rounded to the
+largest float are checked as exact binary products, including the inactive
+discounted leg, so an above-range product cannot hide behind rounding.
+These are stable binary64 bounds, not generally exact real-valued outputs.
+See [`test_monetary_bounds.py`](../tests/test_monetary_bounds.py).
+
 - Close ratios use `log1p` on the original asset/strike difference, not the
   difference of rounded asset logs. Opposing log-ratio and carry cancellation
   receives a width-independent precision repair described below. Equal and
@@ -28,11 +40,11 @@ infinite-volatility limit, not a finite IV quote.
   over $4\le m-t\le5$ and is used alone beyond five, avoiding cancellation
   in either a Mills-ratio subtraction or $1-mR(m)$. Small widths use an odd
   expansion through degree 17, blended into separated scaled normal terms
-  over $0.1\le t\le0.2$. These overlapping handoffs avoid a discrete rounding
-  jump between equivalent formulas. The geometric monetary scale is multiplied
+  over $0.1\le t\le0.2$. These overlapping handoffs reduce discrete rounding
+  jumps between equivalent formulas. The geometric monetary scale is multiplied
   separately when representable, with log scaling only when an intermediate would underflow
   or overflow. Complementary normal distances between five and six blend
-  into a direct-upper-bound formula to avoid a rounding jump at the handoff.
+  into a direct-upper-bound formula to reduce rounding jumps at the handoff.
   When both distances are at least six, prices only subtract the two scaled
   normal tails from the direct discounted upper bound. This avoids
   geometric-scale rounding above that bound and overflowing intermediate
@@ -46,10 +58,15 @@ infinite-volatility limit, not a finite IV quote.
 - At equal original asset and strike, tiny carry and positive subnormal widths
   are scaled before multiplication, transferring an offset into the monetary
   log scale. Thus underflowed $(r-q)T$ or a coarsely rounded width need not erase
-  a representable spot premium or deterministic intrinsic. Black-76 similarly
-  rescales positive subnormal ATM widths while retaining the supplied $D$.
-  A computed zero width stays deterministic: scaling never revives its
-  positive-volatility premium.
+  a representable spot premium or deterministic intrinsic. For positive ATM
+  widths below $2^{-768}$, an exact power-of-two transfer precedes the small
+  product, with the inverse transfer after monetary scaling. Black-76 retains
+  the supplied $D$. This covers normal and subnormal widths on both sides of
+  the tiny-product handoffs without moving the discontinuity to larger widths
+  in the tested cases. A computed zero width stays deterministic: scaling never
+  revives its positive-volatility premium, and higher risks still reject it.
+  See [`test_width_seam.py`](../tests/test_width_seam.py) and
+  [`test_risk_extremes.py`](../tests/test_risk_extremes.py).
 
 ### Carry precision and drift roots
 
@@ -80,9 +97,16 @@ even after $x$ is accurate. Selected near-root and tiny-width cases recompute
 both terms from the original inputs: the dyadic drift
 $(r-q\pm\sigma^2/2)T$ is combined exactly before a 100-digit log-ratio and
 width calculation. This retains a subnormal dividend surviving an exact drift
-cancellation, including its sign in Vanna and Volga. At $S=K$, higher risks use
-$H=d_1/2$ rather than cancelling drift again in Charm and Color. These are
-local repairs, not arbitrary-precision public outputs or an all-domain guarantee.
+cancellation, including its sign in Vanna and Volga. Equal-asset repairs extend
+through $\min(|d_1|,|d_2|)\le w/4$: moderate cancellation above $w2^{-8}$
+uses eligible extended arithmetic for $10^{-100}\le w\le10^{100}$; severe
+cancellation or unavailable extended precision retains the exact-dyadic path.
+At $S=K$, higher risks use $H=d_1/2$ rather than cancelling drift again in
+Charm and Color. Unequal-asset Charm also conditions the drift-root
+subtraction instead of losing the adjacent-asset contribution.
+See [`test_drift_precision.py`](../tests/test_drift_precision.py) and
+[`test_risk_extremes.py`](../tests/test_risk_extremes.py). These are local
+repairs, not arbitrary-precision public outputs or an all-domain guarantee.
 
 ### Optimized scalar evaluation
 
@@ -141,7 +165,7 @@ $H=(r-q)T/w-d_2/2$. At strictly positive maturity and volatility:
 | Theta | $-V_T=-A p\sigma/(2\sqrt{T})+s[qA\Phi(s d_1)-rB\Phi(s d_2)]$ |
 | Rho | $V_r=sTB\Phi(s d_2)$ |
 | Vanna | $V_{S\sigma}=-a p d_2/\sigma$ |
-| Volga (Vomma) | $V_{\sigma\sigma}=\mathrm{Vega}\,d_1d_2/\sigma$ |
+| Volga (Vomma) | $V_{\sigma\sigma}=\mathrm{Vega}\cdot d_1d_2/\sigma$ |
 | Charm | $-\partial_T\Delta=q\Delta-a pH/T$ |
 | Speed | $\partial_S\Gamma=-\Gamma(1+d_1/w)/S$ |
 | Color | $-\partial_T\Gamma=\Gamma[q+1/(2T)+d_1H/T]$ |
@@ -190,8 +214,27 @@ and the independent calendar finite differences in
 - Pricing rejects nonfinite inputs, nonpositive spot/forward/strike/discount,
   negative maturity/volatility, incompatible shapes, and unsupported discount
   exponents or discounted assets. A representable price does not imply every
-  Greek is representable. Underflowed final values can be zero; subnormal results
-  do not carry a uniform relative-error guarantee.
+  Greek is representable. A discount factor that underflows in isolation need
+  not destroy a representable final monetary amount; conversely, both
+  discounted assets must fit even when the requested option price would fit.
+  Near the largest float, finite headroom and complementary-tail arithmetic
+  avoid overflowing an otherwise representable price. Final monetary
+  underflow can still produce zero; subnormal results do not carry a uniform
+  relative-error guarantee.
+
+Near-limit risk repairs distinguish tested finite, exact-maximum, and
+above-range products using original monetary factors, but still use rounded
+normal probabilities. They do not certify exact mathematical representability.
+For example, let $M_{\max}$ be the largest binary64 float and take a call with
+$S=K=M_{\max}/4$, $T=8$, $r=0$, $\sigma=0.25$, and
+`q = nextafter(-0.03125, -infinity)`. Binary64 $\Phi(d_2)=0.5$ gives returned
+Rho $M_{\max}$, while the exact-input mathematical Rho is about
+$0.564\cdot\mathrm{ulp}(M_{\max})$ above it. CDF rounding can therefore move Rho
+across the representability boundary within one ULP. Higher-risk validation
+rejects nonfinite computed risks, not every mathematically out-of-range risk
+whose computed value is finite. See
+[`test_risk_extremes.py`](../tests/test_risk_extremes.py) and
+[IV and monetary limits](../BENCHMARKS.md#iv-and-monetary-limits).
 
 ## IV, Vega, and observable errors
 
@@ -199,18 +242,53 @@ Spot IV uses safeguarded Newton steps inside an expanding bracket, otherwise
 bisection; Black-76 uses bisection. Both cap expansion at `max_volatility`.
 The monetary scale $M$ includes the upper bound and absolute target, with a
 smallest-subnormal floor (spot also explicitly includes the lower bound).
-Default price tolerance is $10^{-12}M$; spot additionally accepts an absolute
-`price_tolerance`, default zero. Bound comparisons allow $32\cdot\mathrm{ulp}(M)$.
-A target within the larger of price/bound tolerance of the lower bound returns
-zero IV. Upper-bound proximity requires infinite volatility, unless the
-lower-bound exit has already applied to collapsed bounds.
+Effective price tolerance $\tau$ is `relative_price_tolerance` times $M$
+(default $10^{-12}M$), plus spot's absolute `price_tolerance` (default zero).
+The financial bound allowance $\beta=32\cdot\mathrm{ulp}(M)$ is separate.
 
-A successful result distinguishes `lower_bound`, `price_residual`, and
-`volatility_bracket`. Residual is model minus target in the original monetary
-units, including Black-76 PV units; normalized residual divides by $M$.
-A bracket exit need not satisfy the price tolerance. `InputValidationError`,
-`NoArbitrageError`, and `ImpliedVolatilityError` distinguish invalid controls,
-out-of-bound quotes, and infinite-volatility/bracketing/convergence failures.
+Exit priority matters:
+
+1. Invalid inputs and controls are rejected before endpoint success.
+   Out-of-bound quotes beyond $\beta$ are arbitrage errors even under loose
+   convergence tolerances, including when a bound subtraction overflows.
+   Nonfinite bounds or the lower residual cannot certify a solve.
+2. Equal lower and upper bounds return `lower_bound`. Otherwise, a target at
+   or above the upper bound requires infinite volatility. A nonfinite
+   effective price tolerance is rejected before further convergence exits.
+3. A target within $\beta$ below the upper bound requires infinite volatility
+   if it is more than $\beta$ above the lower bound. A loose $\tau$ cannot
+   override this. If both financial allowances overlap and the target is
+   strictly below the distinct upper bound, lower-bound admission wins.
+4. A remaining target within $\max(\tau,\beta)$ of the lower bound returns
+   zero IV with `lower_bound`.
+5. Expansion stops at an endpoint satisfying the price tolerance, a positive
+   residual, or the cap. A qualifying endpoint returns `price_residual`,
+   including a slightly negative residual at the cap. Without qualification,
+   a negative cap residual is a bracketing failure, not a width success.
+6. Iteration tests price residual before a width exit. Last evaluated
+   candidates retain their price/width success opportunities before iteration
+   exhaustion is reported.
+
+A `volatility_bracket` result certifies finite binary64 endpoints $l,h$ and
+residuals $R_l,R_h$, with $0\le l\le\sigma\le h\le$ `max_volatility`,
+$R_l\le0\le R_h$, and $h-l\le$ `volatility_tolerance`. Merely reaching the cap
+or exhausting iterations cannot create this certificate. It need not satisfy
+the price tolerance. `lower_bound` is a boundary-admission result, while
+`price_residual` certifies $|V-\mathrm{target}|\le\tau$; neither promises a
+signed narrow bracket.
+
+These signs belong to rounded model evaluations, not an arbitrary-precision
+root enclosure. At tiny tolerances, the reported interval can exclude the
+mathematical root even when its binary64 sign and width checks pass. Local
+price reversals and rounded plateaus further preclude a global strict
+monotonicity claim. Residual is model minus target in original monetary units,
+including Black-76 PV units; normalized residual divides by $M$.
+`InputValidationError`, `NoArbitrageError`, and `ImpliedVolatilityError`
+distinguish invalid controls, out-of-bound quotes, and infinite-volatility,
+bracketing, or convergence failures. See
+[`test_iv_termination.py`](../tests/test_iv_termination.py),
+[`test_monetary_bounds.py`](../tests/test_monetary_bounds.py), and
+[IV and monetary limits](../BENCHMARKS.md#iv-and-monetary-limits).
 
 Locally, $|\delta\sigma|\approx|\delta V|/\mathrm{Vega}$, so a small
 monetary residual is not a volatility accuracy certificate. In
@@ -232,6 +310,13 @@ remain observable. Theta can recover a finite carry leg after the direct
 rate-times-discounted-asset product has reported overflow, but only when an
 interior CDF probability rescales it. Saturated infinities and `inf * 0`
 diagnostics remain; this does not suppress unrelated Greek overflow.
+Rho likewise repairs lost $KT$, discount, and probability products only after
+their direct overflow, underflow, or invalid events have been observable.
+Original monetary/time factors recover selected finite and subnormal results;
+near-maximum re-evaluation uses the computed CDF weight and retains true
+overflow relative to that weight. Deterministic Rho includes its exercise
+weight in this scaling. The CDF limitation above still applies.
+See [`test_risk_extremes.py`](../tests/test_risk_extremes.py).
 
 `d1_d2` reports the rate/time and yield/time underflows before constructing
 its width. Its callback regression mutates the volatility array during that
@@ -280,7 +365,7 @@ naive sum of already rounded row displays. Individual nonfinite row exposures ar
 rejected; an unrepresentable aggregate, including gross exposure, can be infinite.
 
 P&L uses opening fixed-vol Delta, Gamma, and Vega with realized input changes.
-Its `theta` component is diffusion-only $-\sigma^2S^2\Gamma\,dt/2$ times
+Its `theta` component is diffusion-only $-\sigma^2S^2\Gamma\cdot dt/2$ times
 signed units; `carry` contains the rest of opening calendar Theta plus supplied
 signed carry cash. Trades are end-marked value plus signed execution cash and
 fees. Total is final minus initial value plus execution and carry cash. Products,
@@ -312,6 +397,18 @@ subnormal results; it is not an absolute unit-sized floor.
 | [`test_risk_netting.py`](../tests/test_risk_netting.py), `test_higher_risk_zero_neighbors_keep_their_summand_scale` | Adjacent spots around Speed/Charm zeros: $5\cdot10^{-11}\lvert y\rvert+64\epsilon L+8\cdot\mathrm{ulp}(\mathrm{float}(y))$, where $L$ is the sum of absolute analytic summands and $\epsilon=2^{-52}$. Relative error alone is inappropriate at a cancellation zero. |
 | [`test_tail_scaling.py`](../tests/test_tail_scaling.py), `test_scaled_normal_tails_reach_all_first_order_consumers` | Normal distances 37.8, 40, 43.75 with large asset or discount scales; price and all first Greeks against independent Decimal continued fractions, relative tolerance $2\cdot10^{-11}$ and absolute tolerance $8\cdot\mathrm{ulp}(0)$. |
 | [`test_iv_reference.py`](../tests/test_iv_reference.py), `test_independent_call_put_iv_and_arbitrage` | Independent 70-digit prices across monetary scales and negative carry; repricing budget $(10^{-13}+3\cdot10^{-14})$ times the reference upper bound, and fixture-specific absolute IV tolerance $2\cdot10^{-9}$. |
+
+The carry-geometry adjacent-price allowance above is one-sided and local to
+its published fixtures: it tolerates small reversals, not just forward
+increments. It is neither a global monotonicity budget nor a universal bound
+on reversals. The stricter ordered tiny-ATM fixtures in
+[`test_width_seam.py`](../tests/test_width_seam.py) do not establish ordering
+for every finite input. New bounds, termination, drift, and risk controls in
+[`test_monetary_bounds.py`](../tests/test_monetary_bounds.py),
+[`test_iv_termination.py`](../tests/test_iv_termination.py),
+[`test_drift_precision.py`](../tests/test_drift_precision.py), and
+[`test_risk_extremes.py`](../tests/test_risk_extremes.py) supplement, rather than
+relax, the published budgets.
 
 The strict price budget has no unit-sized absolute floor, inverse-width
 allowance, or Greek summand-scale relaxation; an exact zero reference requires

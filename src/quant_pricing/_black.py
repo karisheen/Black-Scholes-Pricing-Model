@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
+from math import isfinite, sqrt
 from typing import Any, TypeAlias, overload
 
 import numpy as np
@@ -34,6 +35,12 @@ _HAS_EXTENDED = (
 _BINARY64_CUTOFF = 0.5
 # Keep the former f <= 1e-4 repair fully Decimal even on wider platforms.
 _EXTENDED_CUTOFF = max(2.0 ** (52 - _EXTENDED_BITS), 2e-4)
+# At S=K, min(|d1|, |d2|) <= width/4 selects cancellation between
+# carry and half-variance magnitudes within a factor of two. Sterbenz makes
+# subtraction of the rounded operands exact, not their accumulated errors;
+# recover the original dyadic drift instead. Equal carry has |d1|=|d2|=width/2
+# and stays on the ordinary path.
+_ATM_ROOT_FRACTION = 0.25
 _DEFAULT_NUMPY_ERRORS = {
     "divide": "warn",
     "over": "warn",
@@ -46,6 +53,29 @@ def _finish(value: FloatArray, like: _Float) -> _Float:
     return value if isinstance(like, np.ndarray) else np.float64(value.item())
 
 
+def _wide_atm_terms(
+    rate: FloatArray,
+    dividend_yield: FloatArray,
+    time: FloatArray,
+    volatility: FloatArray,
+) -> tuple[FloatArray, FloatArray] | None:
+    """Recompute moderately cancelling equal-asset terms from original inputs.
+
+    Callers select widths in [1e-100, 1e100] and root fractions above 2**-8.
+    Severe cancellation still needs the exact dyadic precision path.
+    """
+    if not _HAS_EXTENDED:
+        return None
+    carry = rate.astype(np.longdouble) - dividend_yield.astype(np.longdouble)
+    sigma = volatility.astype(np.longdouble)
+    half_variance = sigma * sigma * 0.5
+    root_time = np.sqrt(time.astype(np.longdouble))
+    return (
+        np.asarray((carry + half_variance) * root_time / sigma, dtype=np.float64),
+        np.asarray((carry - half_variance) * root_time / sigma, dtype=np.float64),
+    )
+
+
 def precise_standardized(
     spot: float,
     strike: float,
@@ -55,6 +85,30 @@ def precise_standardized(
     dividend_yield: float,
 ) -> tuple[float, float]:
     """Recover near-root or tiny-width geometry from finite original inputs."""
+    if _HAS_EXTENDED and spot == strike:
+        # Python arithmetic selects the tier without reporting a second set of
+        # NumPy width/carry events. Match the ordinary equal-asset geometry.
+        scalar_time = float(time)
+        scalar_sigma = float(volatility)
+        scalar_width = scalar_sigma * sqrt(scalar_time)
+        if 1e-100 <= scalar_width <= 1e100:
+            scalar_rate = float(rate)
+            scalar_yield = float(dividend_yield)
+            scalar_carry = (scalar_rate - scalar_yield) * scalar_time
+            if not isfinite(scalar_carry):
+                scalar_carry = scalar_rate * scalar_time - scalar_yield * scalar_time
+            scaled = scalar_carry / scalar_width
+            half_width = 0.5 * scalar_width
+            distance = min(abs(scaled + half_width), abs(scaled - half_width))
+            if scalar_width * 2.0**-8 < distance <= scalar_width * _ATM_ROOT_FRACTION:
+                wide = _wide_atm_terms(
+                    np.asarray(rate),
+                    np.asarray(dividend_yield),
+                    np.asarray(time),
+                    np.asarray(volatility),
+                )
+                if wide is not None:
+                    return float(wide[0]), float(wide[1])
     # Combine the original dyadics exactly before rounding: drift and variance
     # can cancel while a dividend survives far below either term's precision.
     carry = Fraction.from_float(rate) - Fraction.from_float(dividend_yield)
@@ -74,11 +128,16 @@ def precise_standardized(
             traps=[],
         )
     ):
-        asset = Decimal.from_float(float(spot))
-        exercise = Decimal.from_float(float(strike))
         expiry = Decimal.from_float(float(time))
         sigma = Decimal.from_float(float(volatility))
-        money = (asset / exercise).ln()
+        if spot == strike:
+            # The log-ratio is exactly zero; only the exact dyadic drift and
+            # high-precision width are needed, not an arbitrary-precision log.
+            money = Decimal(0)
+        else:
+            asset = Decimal.from_float(float(spot))
+            exercise = Decimal.from_float(float(strike))
+            money = (asset / exercise).ln()
         width = sigma * expiry.sqrt()
         upper = money + (
             Decimal(upper_drift.numerator) / Decimal(upper_drift.denominator)
@@ -352,26 +411,6 @@ def _intrinsic(
         return np.asarray(np.exp(log_strike) * -np.expm1(np.minimum(x, 0.0)))
 
 
-@overload
-def intrinsic(
-    call: bool, log_asset: FloatArray, log_strike: FloatArray, x: FloatArray
-) -> FloatArray: ...
-
-
-@overload
-def intrinsic(
-    call: bool, log_asset: np.float64, log_strike: np.float64, x: np.float64
-) -> np.float64: ...
-
-
-def intrinsic(call: bool, log_asset: _Float, log_strike: _Float, x: _Float) -> _Float:
-    """Return discounted intrinsic value without subtracting rounded logs."""
-    return _finish(
-        _intrinsic(call, np.asarray(log_asset), np.asarray(log_strike), np.asarray(x)),
-        log_asset,
-    )
-
-
 def _time_value(
     log_asset: FloatArray,
     log_strike: FloatArray,
@@ -595,6 +634,26 @@ def _scalar_time_value(
     )
 
 
+def _bounded_add(
+    lower: FloatArray, time_value: FloatArray, upper: FloatArray
+) -> FloatArray:
+    """Add time value without crossing finite monetary headroom."""
+    risky = upper > 0.5 * _FLOAT_INFO.max
+    if np.any(risky):
+        high = upper[risky]
+        low = lower[risky]
+        headroom = high - low
+        # FastTwoSum for high + (-low), where high >= low >= 0. Its
+        # residual identifies upward rounding of the available headroom.
+        # Round that difference down before adding, not after an overflow.
+        residual = (high - headroom) - low
+        rounded_up = residual < 0.0
+        if np.any(rounded_up):
+            headroom[rounded_up] = np.nextafter(headroom[rounded_up], 0.0)
+        time_value[risky] = np.minimum(time_value[risky], headroom)
+    return np.asarray(lower + time_value)
+
+
 def _regular_price(
     call: bool,
     log_asset: FloatArray,
@@ -603,6 +662,7 @@ def _regular_price(
     width: FloatArray,
     first: FloatArray,
     second: FloatArray,
+    bounds: tuple[FloatArray, FloatArray] | None,
 ) -> FloatArray:
     if str(special.geterr()["underflow"]) != "ignore":
         # Preserve first-then-second diagnostics across the entire broadcast.
@@ -615,18 +675,31 @@ def _regular_price(
             log_ndtr(-first)
     complements = (first >= 5.0) & (second <= -5.0)
     if not np.any(complements):
-        return np.asarray(
-            _intrinsic(call, log_asset, log_strike, x)
-            + _time_value(log_asset, log_strike, x, width)
+        lower = (
+            _intrinsic(call, log_asset, log_strike, x) if bounds is None else bounds[0]
+        )
+        time_value = _time_value(log_asset, log_strike, x, width)
+        return (
+            np.asarray(lower + time_value)
+            if bounds is None
+            else _bounded_add(lower, time_value, bounds[1])
         )
     saturated = (first >= 6.0) & (second <= -6.0)
     result = np.empty_like(width)
     remaining = ~saturated
     if np.any(remaining):
-        result[remaining] = _intrinsic(
-            call, log_asset[remaining], log_strike[remaining], x[remaining]
-        ) + _time_value(
+        lower = (
+            _intrinsic(call, log_asset[remaining], log_strike[remaining], x[remaining])
+            if bounds is None
+            else bounds[0][remaining]
+        )
+        time_value = _time_value(
             log_asset[remaining], log_strike[remaining], x[remaining], width[remaining]
+        )
+        result[remaining] = (
+            lower + time_value
+            if bounds is None
+            else _bounded_add(lower, time_value, bounds[1][remaining])
         )
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         # Both complements are small. Scale each density before multiplying
@@ -641,7 +714,11 @@ def _regular_price(
         strike_tail = np.exp(log_strike[complements] - 0.5 * right * right) * (
             0.5 * erfcx(right / _SQRT_TWO)
         )
-        upper = np.exp((log_asset if call else log_strike)[complements])
+        upper = (
+            np.exp((log_asset if call else log_strike)[complements])
+            if bounds is None
+            else bounds[1][complements]
+        )
         direct = upper - (asset_tail + strike_tail)
         fully_saturated = saturated[complements]
         result[saturated] = direct[fully_saturated]
@@ -667,6 +744,8 @@ def black_price(
     width: FloatArray,
     first: FloatArray,
     second: FloatArray,
+    *,
+    bounds: tuple[FloatArray, FloatArray] | None = None,
 ) -> FloatArray: ...
 
 
@@ -679,6 +758,8 @@ def black_price(
     width: np.float64,
     first: np.float64,
     second: np.float64,
+    *,
+    bounds: tuple[np.float64, np.float64] | None = None,
 ) -> np.float64: ...
 
 
@@ -690,12 +771,17 @@ def black_price(
     width: _Float,
     first: _Float,
     second: _Float,
+    *,
+    bounds: tuple[FloatArray, FloatArray] | tuple[np.float64, np.float64] | None = None,
 ) -> _Float:
     """Price from discounted asset logs and consistently standardized terms.
 
     All numeric arguments are either float64 arrays (including 0d arrays) or
     float64 scalars. The result retains that distinction. Zero widths are
     deterministic; positive widths use the same arithmetic for scalars and arrays.
+    Supplied bounds retain the caller's discounted monetary geometry, with the
+    same shape as the pricing inputs. Omitted bounds retain log-scaled arithmetic
+    for normalized kernels and internally rescaled repricing.
     """
     if (
         (
@@ -731,9 +817,11 @@ def black_price(
             and abs(scalar_x) / scalar_width <= 64.0
             and not (first >= 5.0 and second <= -5.0)
         ):
-            # Keep exp/expm1 on NumPy's binary64 kernels, including the sign
-            # of zero chosen by maximum/minimum in the array intrinsic.
-            if call:
+            # Keep the raw normalized kernel on NumPy's exp/expm1 arithmetic;
+            # public callers instead supply their direct discounted intrinsic.
+            if bounds is not None:
+                scalar_intrinsic = bounds[0]
+            elif call:
                 scalar_intrinsic = np.exp(scalar_asset) * -np.expm1(
                     -(scalar_x if scalar_x > 0.0 else 0.0)
                 )
@@ -744,6 +832,13 @@ def black_price(
             scalar_price = scalar_intrinsic + _scalar_time_value(
                 scalar_asset, scalar_strike, scalar_x, scalar_width
             )
+            if bounds is not None:
+                # This scale cannot overflow. Avoid two scalar ufunc calls;
+                # comparisons leave NaN prices alone and ties take bound zeros.
+                if scalar_price <= bounds[0]:
+                    scalar_price = bounds[0]
+                if scalar_price >= bounds[1] or bounds[1] != bounds[1]:
+                    scalar_price = bounds[1]
             return (
                 np.asarray(scalar_price)
                 if isinstance(log_asset, np.ndarray)
@@ -755,11 +850,18 @@ def black_price(
     total = np.asarray(width)
     d1 = np.asarray(first)
     d2 = np.asarray(second)
+    array_bounds = (
+        None if bounds is None else (np.asarray(bounds[0]), np.asarray(bounds[1]))
+    )
     regular = total > 0.0
     if np.all(regular):
-        result = _regular_price(call, la, lk, money, total, d1, d2)
+        result = _regular_price(call, la, lk, money, total, d1, d2, array_bounds)
     else:
-        result = _intrinsic(call, la, lk, money)
+        result = (
+            _intrinsic(call, la, lk, money)
+            if array_bounds is None
+            else array_bounds[0].copy()
+        )
         if np.any(regular):
             result[regular] = _regular_price(
                 call,
@@ -769,5 +871,10 @@ def black_price(
                 total[regular],
                 d1[regular],
                 d2[regular],
+                None
+                if array_bounds is None
+                else (array_bounds[0][regular], array_bounds[1][regular]),
             )
+    if array_bounds is not None:
+        np.clip(result, array_bounds[0], array_bounds[1], out=result)
     return _finish(result, log_asset)

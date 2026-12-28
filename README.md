@@ -110,10 +110,14 @@ failures raise `ImpliedVolatilityError` with distinct diagnostics.
 
 The default relative price tolerance is `1e-12` of a bound-derived monetary
 scale; spot IV also accepts an absolute tolerance (default zero). Lower-bound
-proximity can return zero IV. A `volatility_bracket` exit is not a price-residual
-certificate. Low Vega and rounded quotes limit recoverable volatility even when
-repricing is accurate. Scalar pricing, valuation, and IV retain the same numerical
-policy within their supported domains; other cases use the full validated paths.
+proximity can return zero IV. A `volatility_bracket` exit requires a genuine
+signed residual bracket on the rounded pricing model, but is not a price-residual
+certificate. A cap endpoint can succeed if its residual meets the price tolerance;
+an unreachable target at the cap fails rather than receiving a width certificate.
+See [Numerical policy](docs/numerics.md#iv-vega-and-observable-errors) for details.
+Low Vega and rounded quotes limit recoverable volatility even when repricing is
+accurate. Scalar pricing, valuation, and IV retain the same numerical policy within
+their supported domains; other cases use the full validated paths.
 NumPy and SciPy error settings remain observable: explicit raise modes can
 interrupt a calculation before a numerical repair, even when its final result
 would be representable.
@@ -623,14 +627,16 @@ proof equality for those revisions and fixtures. It predates the carry-precision
 repairs; separate array and prepared-policy controls did not show a comparable
 gain.
 
-The [carry-precision comparison](BENCHMARKS.md#carry-precision-comparison)
-measures the cost of the newer numerical policy, not an identical-output
+The historical [carry-precision comparison](BENCHMARKS.md#carry-precision-comparison)
+measured the cost of that numerical policy, not an identical-output
 acceleration. With the same public scenario driver, 48-position warm p50 rose
 from 22.768 to 23.193 ms and p95 from 24.212 to 37.408 ms; the 96-contract
 workload also became slower. Ordered outputs matched exactly for the 48-position
 and small controls, but not for 96 contracts: Greek changes of 1–2 ULP propagate
 into grouped exposures. The guide retains the initial adverse observations and
-reports a separate tail repeat without pooling it into them.
+reports a separate tail repeat without pooling it into them. See
+[IV and monetary limits](BENCHMARKS.md#iv-and-monetary-limits) for the latest
+comparison.
 
 These are workload-specific measurements on an Intel i5-7360U, not a broad
 speedup or latency guarantee. Older pre-correction results are not like-for-like

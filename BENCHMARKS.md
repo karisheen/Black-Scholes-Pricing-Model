@@ -35,6 +35,97 @@ amortizes that overhead and moves the distribution calculations into compiled
 NumPy/SciPy kernels. Results will vary by hardware and dependency version, so CI
 does not enforce a fragile wall-clock threshold.
 
+## IV and monetary limits
+
+This correction-cost comparison uses three exact revisions:
+
+- X: corrected reference from #17, `20acaace90e75614e5c7218f1a95969cf437b49a`;
+- A: `e0d5cff98edb877bbc691060aba4135e947e5620`;
+- B: numerical target `ce0755a7518a77b3aaad21eb0a39c54bd0c5e641`.
+
+Measurements used an Intel i5-7360U, macOS x86-64, CPython 3.13.5,
+NumPy 2.5.1 and SciPy 1.18.0, one math thread and GC enabled. All arms
+used the same scenario benchmark functions from A. The order
+**XABBAXABXXBA** gives four fresh processes per arm. Each excludes its first
+invocation per workload, then records five warm wall/process-CPU calls.
+Wall p50/p95 are nearest-rank entries 10/19 of 20 pooled samples; CPU medians
+average entries 10/11. Imports, fixtures and output checks are outside timing;
+first invocations are not interpreter-startup measurements.
+
+| Public scenario workload | X wall p50 / p95 (ms) | A wall p50 / p95 (ms) | B wall p50 / p95 (ms) | X → A → B CPU median (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 48 positions, three scenarios | 179.622 / 197.568 | 25.047 / 36.938 | 25.458 / 29.806 | 178.506 → 25.134 → 25.420 |
+| 96 distinct contracts, two shocks | 240.821 / 264.617 | 33.062 / 52.296 | 33.949 / 46.052 | 239.373 → 32.876 → 33.514 |
+
+Ordered inputs match across arms, but both B ordered-output hashes differ
+from A: this is **not an identical-output speedup**. The 96 × 2 comparison
+uses the same 192 position/scenario inputs. Against A, 74 per-unit prices
+change by at most 6 ULP, with no Greek changes; the maximum absolute
+reported total change is at most 3.75e-11. These are observed fixture
+differences, not global monetary-error bounds or an accuracy proof.
+B's central scenario timings are slightly higher than A's; lower observed
+tails do not establish a latency improvement.
+
+For reproduction, use A's public
+[`benchmarks/scenarios.py`](benchmarks/scenarios.py) functions in every
+locked checkout: `_fixture(48)` and `_fixture(96, distinct=True)`, with
+`_reports(*fixture)` as the timed workload. Adapt the public-driver procedure
+below to the three revisions and order above, retaining the one-thread
+environment, tracing off and GC enabled. Compare ordered inputs and outputs
+separately; do not require the known changed outputs to match.
+
+### Separate synthetic cost probes
+
+These are different timing generations, not samples pooled with the scenario
+table or with one another. Two separate A/B ABBA runs each used two fresh
+processes per arm, one excluded first call and five warm calls per workload
+(ten pooled observations; nearest-rank p95 is the maximum).
+
+| Synthetic workload | Initial A → B wall p50 / p95 (ms) | Separate repeat A → B wall p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Ordinary 10,000-lane spot prices | 3.991 / 5.572 → 3.979 / 6.291 | 4.049 / 5.452 → 3.905 / 5.573 |
+| 512 near-forward spot prices | 0.736 / 3.514 → 0.779 / 0.840 | 0.926 / 1.476 → 0.773 / 0.834 |
+| 16 spot IV solves | 13.485 / 23.466 → 12.054 / 15.234 | 14.235 / 31.940 → 12.674 / 101.522 |
+| 16 Black-76 IV solves | 7.779 / 13.542 → 7.720 / 10.090 | 8.702 / 15.126 → 8.973 / 12.132 |
+
+A separate three-arm generation compared A, native B and B with extended
+arithmetic disabled (F), in order **ABFFBABFAAFB**: four processes per arm,
+seven warm calls after the excluded first, 28 observations per arm.
+Ordinary-price wall p50/p95 was **4.896 / 6.587 → 4.401 / 9.760 ms**
+(A → B), versus **23.352 / 28.672 ms** for F. Near-forward values were
+**0.928 / 1.388 → 1.021 / 1.964 ms**, versus **16.978 / 22.893 ms** for F.
+Ordinary CPU medians were **4.639 → 4.440 → 23.236 ms**; near-forward
+CPU medians were **0.909 → 0.983 → 16.872 ms**. The changed output hashes
+preclude an identical-output acceleration claim for these native A/B probes.
+
+An isolated homogeneous ATM probe used `S = K = 100`, `T = 1`,
+`r = 0.03`, `q = 0.01`, and volatility `0.25`. Each comparison below
+used its own ABBA sequence, two fresh processes per arm and seven warm calls
+after one excluded first call. CPU figures are medians of 14 warm samples.
+
+| Homogeneous drift workload | Native A → B CPU median (ms) | Separate B native → no-wide CPU median (ms) |
+| --- | ---: | ---: |
+| 128-lane `d1_d2` | 0.195 → 0.262 | 0.364 → 5.086 |
+| 128-lane standard Greeks | 0.467 → 0.558 | 1.130 → 5.780 |
+| 16 scalar `advanced_greeks` calls | 1.196 → 1.807 | 2.931 → 2.903 |
+
+Thus homogeneous drift has a measurable native correction cost. The
+equal-carry control (`r = q = 0.01`) gave native A → B CPU medians of
+**0.192 → 0.197**, **0.471 → 0.486**, and **10.361 → 10.996 ms**,
+respectively. A separate 16-solve ATM Black-76 probe (call target 10,
+`F = K = 100`, `T = 1`, discount factor 0.99, default solver controls)
+gave **8.851 → 8.952 ms**; it is not the mixed-IV workload above.
+The no-wide comparison changes dispatch on this same machine, not hardware;
+its homogeneous outputs match native B, but this is not an all-input
+portability proof. Do not combine its native baseline with the other run.
+
+The synthetic price/IV probes are not workloads of the public scenario
+driver or market-frequency estimates. Small, process-clustered samples,
+mixed paired results and noisy tails support neither broad acceleration nor
+machine-independent timing or correctness claims. Thread limits do not
+establish affinity or an idle host. Monetary boundary and IV conditioning
+limits remain numerical concerns, not conclusions that timing can establish.
+
 ## Carry precision comparison
 
 This numerical-correction cost comparison uses published main
