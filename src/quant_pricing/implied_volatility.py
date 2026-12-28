@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from sys import float_info
 from typing import Literal, TypeAlias
 
 import numpy as np
@@ -85,6 +87,64 @@ def _scalar_price(
     return value
 
 
+def _price_gap(model_price: float, target: float) -> float:
+    gap = model_price - target
+    if not math.isfinite(model_price) or not math.isfinite(gap):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
+    return gap
+
+
+def _expand_bracket(
+    solve_price: Callable[[float], float],
+    high: float,
+    target: float,
+    tolerance: float,
+    maximum: float,
+) -> tuple[float, float, float]:
+    """Stop at a qualifying endpoint, a positive residual, or the search cap."""
+    while True:
+        value = solve_price(high)
+        residual = _price_gap(value, target)
+        if residual >= -tolerance or high == maximum:
+            return high, value, residual
+        high = maximum if high >= maximum - high else 2.0 * high
+
+
+def _midpoint(low: float, high: float) -> float:
+    if low <= float_info.max - high:
+        return 0.5 * (low + high)
+    return low + 0.5 * (high - low)
+
+
+def _certify_bracket(
+    low: float,
+    high: float,
+    low_residual: float,
+    high_residual: float,
+    volatility: float,
+    maximum: float,
+    volatility_tolerance: float,
+) -> None:
+    """Require a finite, signed root enclosure, not merely a narrow interval."""
+    width = high - low
+    if not (
+        math.isfinite(low)
+        and math.isfinite(high)
+        and math.isfinite(low_residual)
+        and math.isfinite(high_residual)
+        and math.isfinite(volatility)
+        and math.isfinite(maximum)
+        and math.isfinite(volatility_tolerance)
+        and math.isfinite(width)
+        and 0.0 <= low <= volatility <= high <= maximum
+        and low_residual <= 0.0 <= high_residual
+        and 0.0 <= width <= volatility_tolerance
+    ):
+        raise ImpliedVolatilityError(
+            "could not certify signed implied-volatility bracket"
+        )
+
+
 def _result(
     *,
     volatility: float,
@@ -94,6 +154,7 @@ def _result(
     bracket: tuple[float, float],
     price_scale: float,
     termination_reason: TerminationReason,
+    method: str = "safeguarded-newton",
 ) -> ImpliedVolatilityResult:
     return ImpliedVolatilityResult(
         volatility=volatility,
@@ -101,10 +162,11 @@ def _result(
         iterations=iterations,
         model_price=model_price,
         target_price=target_price,
-        residual=model_price - target_price,
+        residual=_price_gap(model_price, target_price),
         bracket=bracket,
         price_scale=price_scale,
         termination_reason=termination_reason,
+        method=method,
     )
 
 
@@ -199,22 +261,60 @@ def implied_volatility(
     effective_price_tolerance = price_tol + relative_price_tol * price_scale
     bound_tolerance = 32.0 * math.ulp(price_scale)
 
-    if target < lower_bound - bound_tolerance or target > upper_bound + bound_tolerance:
+    if not math.isfinite(lower_bound) or not math.isfinite(upper_bound):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
+    # A finite quote can overflow a bound subtraction. Its signed gap still
+    # establishes arbitrage before residual finiteness becomes a solver concern.
+    lower_gap = lower_bound - target
+    upper_gap = upper_bound - target
+    if lower_gap > bound_tolerance or upper_gap < -bound_tolerance:
         raise NoArbitrageError(
             f"{kind.value} price {target:.16g} is outside no-arbitrage bounds "
             f"[{lower_bound:.16g}, {upper_bound:.16g}]"
         )
-    if target <= lower_bound + max(bound_tolerance, effective_price_tolerance):
+    if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
+
+    low = high = 0.0
+    low_residual = high_residual = lower_gap
+
+    def result(
+        volatility: float,
+        model_price: float,
+        iterations: int,
+        reason: TerminationReason,
+    ) -> ImpliedVolatilityResult:
+        if reason == "volatility_bracket":
+            _certify_bracket(
+                low,
+                high,
+                low_residual,
+                high_residual,
+                volatility,
+                maximum,
+                volatility_tol,
+            )
         return _result(
-            volatility=0.0,
-            iterations=0,
-            model_price=lower_bound,
+            volatility=volatility,
+            iterations=iterations,
+            model_price=model_price,
             target_price=target,
-            bracket=(0.0, 0.0),
+            bracket=(low, high),
             price_scale=price_scale,
-            termination_reason="lower_bound",
+            termination_reason=reason,
         )
-    if target >= upper_bound - bound_tolerance:
+
+    if upper_bound == lower_bound:
+        return result(0.0, lower_bound, 0, "lower_bound")
+    if upper_gap <= 0.0:
+        raise ImpliedVolatilityError(
+            f"{kind.value} price at its upper bound requires infinite volatility"
+        )
+    if not math.isfinite(effective_price_tolerance):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price tolerance")
+    if -lower_gap <= max(bound_tolerance, effective_price_tolerance):
+        return result(0.0, lower_bound, 0, "lower_bound")
+    if upper_gap <= bound_tolerance:
         raise ImpliedVolatilityError(
             f"{kind.value} price at its upper bound requires infinite volatility"
         )
@@ -259,54 +359,45 @@ def implied_volatility(
             yield_value,
         )
 
-    low = 0.0
-    high = min(max(guess, 0.2), maximum)
-    high_price = solve_price(high)
-    while high_price < target and high < maximum:
-        high = min(2.0 * high, maximum)
-        high_price = solve_price(high)
-
-    if high_price < target - effective_price_tolerance:
+    high, high_price, high_residual = _expand_bracket(
+        solve_price,
+        min(max(guess, 0.2), maximum),
+        target,
+        effective_price_tolerance,
+        maximum,
+    )
+    if abs(high_residual) <= effective_price_tolerance:
+        if high_residual == 0.0:
+            low = high
+            low_residual = high_residual
+        return result(high, high_price, 1, "price_residual")
+    if high_residual < 0.0:
         raise ImpliedVolatilityError(
-            f"could not bracket implied volatility below max_volatility={maximum:g}; "
-            f"price residual is {high_price - target:.6g}"
+            "could not bracket implied volatility below "
+            f"max_volatility={maximum:g}; price residual is {high_residual:.6g}"
         )
 
     volatility = min(max(guess, low), high)
     if volatility in (low, high):
-        volatility = 0.5 * (low + high)
+        volatility = _midpoint(low, high)
     model_price = solve_price(volatility)
 
     for iteration in range(1, max_iterations + 1):
-        residual = model_price - target
+        residual = _price_gap(model_price, target)
         if abs(residual) <= effective_price_tolerance:
-            return _result(
-                volatility=volatility,
-                iterations=iteration,
-                model_price=model_price,
-                target_price=target,
-                bracket=(low, high),
-                price_scale=price_scale,
-                termination_reason="price_residual",
-            )
+            return result(volatility, model_price, iteration, "price_residual")
 
         if residual < 0.0:
             low = volatility
+            low_residual = residual
         else:
             high = volatility
+            high_residual = residual
 
         if high - low <= volatility_tol:
-            midpoint = 0.5 * (low + high)
+            midpoint = _midpoint(low, high)
             midpoint_price = solve_price(midpoint)
-            return _result(
-                volatility=midpoint,
-                iterations=iteration,
-                model_price=midpoint_price,
-                target_price=target,
-                bracket=(low, high),
-                price_scale=price_scale,
-                termination_reason="volatility_bracket",
-            )
+            return result(midpoint, midpoint_price, iteration, "volatility_bracket")
 
         if kernel is not None and 1e-100 <= volatility <= 1e100:
             vega = kernel.vega()
@@ -325,41 +416,31 @@ def implied_volatility(
             vega = risk.vega
 
         width = high - low
-        candidate = volatility - residual / vega if vega > 1e-14 else math.nan
+        candidate = (
+            volatility - residual / vega
+            if math.isfinite(vega) and vega > 1e-14
+            else math.nan
+        )
         safe_low = low + 0.1 * width
         safe_high = high - 0.1 * width
         volatility = (
             candidate
             if math.isfinite(candidate) and safe_low < candidate < safe_high
-            else 0.5 * (low + high)
+            else _midpoint(low, high)
         )
         model_price = solve_price(volatility)
 
-    final_residual = model_price - target
+    final_residual = _price_gap(model_price, target)
     if final_residual < 0.0:
-        low = max(low, volatility)
+        low = volatility
+        low_residual = final_residual
     else:
-        high = min(high, volatility)
+        high = volatility
+        high_residual = final_residual
     if abs(final_residual) <= effective_price_tolerance:
-        return _result(
-            volatility=volatility,
-            iterations=max_iterations,
-            model_price=model_price,
-            target_price=target,
-            bracket=(low, high),
-            price_scale=price_scale,
-            termination_reason="price_residual",
-        )
+        return result(volatility, model_price, max_iterations, "price_residual")
     if high - low <= volatility_tol:
-        return _result(
-            volatility=volatility,
-            iterations=max_iterations,
-            model_price=model_price,
-            target_price=target,
-            bracket=(low, high),
-            price_scale=price_scale,
-            termination_reason="volatility_bracket",
-        )
+        return result(volatility, model_price, max_iterations, "volatility_bracket")
     raise ImpliedVolatilityError(
         f"implied volatility did not converge in {max_iterations} iterations; "
         f"last volatility={volatility:.16g}, price residual={final_residual:.6g}, "

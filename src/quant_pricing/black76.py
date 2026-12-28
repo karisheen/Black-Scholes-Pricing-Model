@@ -32,7 +32,16 @@ from quant_pricing.exceptions import (
     InputValidationError,
     NoArbitrageError,
 )
-from quant_pricing.implied_volatility import ImpliedVolatilityResult, _require_finite
+from quant_pricing.implied_volatility import (
+    ImpliedVolatilityResult,
+    TerminationReason,
+    _certify_bracket,
+    _expand_bracket,
+    _midpoint,
+    _price_gap,
+    _require_finite,
+    _result,
+)
 
 
 def _inputs(
@@ -174,36 +183,55 @@ def implied_volatility(
     scale = max(upper, abs(target), math.ulp(0.0))
     tolerance = relative_tol * scale
     bound_tolerance = 32.0 * math.ulp(scale)
-    if target < lower - bound_tolerance or target > upper + bound_tolerance:
+    if not math.isfinite(lower) or not math.isfinite(upper):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
+    lower_gap = lower - target
+    upper_gap = upper - target
+    if lower_gap > bound_tolerance or upper_gap < -bound_tolerance:
         raise NoArbitrageError(
             f"price {target:g} is outside bounds [{lower:g}, {upper:g}]"
         )
+    if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price or residual")
+
+    low = high = 0.0
+    low_residual = high_residual = lower_gap
 
     def result(
-        vol: float, value: float, iterations: int, low: float, high: float
+        vol: float, value: float, iterations: int, reason: TerminationReason
     ) -> ImpliedVolatilityResult:
-        return ImpliedVolatilityResult(
+        if reason == "volatility_bracket":
+            _certify_bracket(
+                low,
+                high,
+                low_residual,
+                high_residual,
+                vol,
+                maximum,
+                vol_tol,
+            )
+        return _result(
             volatility=vol,
-            converged=True,
             iterations=iterations,
             model_price=value,
             target_price=target,
-            residual=value - target,
             bracket=(low, high),
             price_scale=scale,
-            termination_reason=(
-                "lower_bound"
-                if iterations == 0
-                else "price_residual"
-                if abs(value - target) <= tolerance
-                else "volatility_bracket"
-            ),
+            termination_reason=reason,
             method="bisection",
         )
 
-    if target <= lower + max(tolerance, bound_tolerance):
-        return result(0.0, lower, 0, 0.0, 0.0)
-    if target >= upper - bound_tolerance:
+    if upper == lower:
+        return result(0.0, lower, 0, "lower_bound")
+    if upper_gap <= 0.0:
+        raise ImpliedVolatilityError(
+            "price at upper bound requires infinite volatility"
+        )
+    if not math.isfinite(tolerance):
+        raise ImpliedVolatilityError("nonfinite implied-volatility price tolerance")
+    if -lower_gap <= max(tolerance, bound_tolerance):
+        return result(0.0, lower, 0, "lower_bound")
+    if upper_gap <= bound_tolerance:
         raise ImpliedVolatilityError(
             "price at upper bound requires infinite volatility"
         )
@@ -232,24 +260,32 @@ def implied_volatility(
             return kernel.price(sigma)
         return float(price(kind, f, k, t, d, sigma))
 
-    low, high = 0.0, min(0.2, maximum)
-    high_price = solve_price(high)
-    while high_price < target and high < maximum:
-        high = min(2.0 * high, maximum)
-        high_price = solve_price(high)
-    if high_price < target - tolerance:
+    high, high_price, high_residual = _expand_bracket(
+        solve_price, min(0.2, maximum), target, tolerance, maximum
+    )
+    if abs(high_residual) <= tolerance:
+        if high_residual == 0.0:
+            low = high
+            low_residual = high_residual
+        return result(high, high_price, 1, "price_residual")
+    if high_residual < 0.0:
         raise ImpliedVolatilityError("could not bracket IV below max_volatility")
-    if abs(high_price - target) <= tolerance:
-        return result(high, high_price, 1, low, high)
     for iteration in range(1, max_iterations + 1):
-        midpoint = 0.5 * (low + high)
+        midpoint = _midpoint(low, high)
         value = solve_price(midpoint)
-        if abs(value - target) <= tolerance or high - low <= vol_tol:
-            return result(midpoint, value, iteration, low, high)
-        if value < target:
+        residual = _price_gap(value, target)
+        if abs(residual) <= tolerance:
+            return result(midpoint, value, iteration, "price_residual")
+        if high - low <= vol_tol:
+            return result(midpoint, value, iteration, "volatility_bracket")
+        if residual < 0.0:
             low = midpoint
+            low_residual = residual
         else:
             high = midpoint
+            high_residual = residual
+    if high - low <= vol_tol:
+        return result(midpoint, value, max_iterations, "volatility_bracket")
     raise ImpliedVolatilityError(
         f"implied volatility did not converge in {max_iterations} iterations; "
         f"PV residual={value - target:g}, bracket=[{low:g}, {high:g}]"
