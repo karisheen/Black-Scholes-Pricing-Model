@@ -343,7 +343,7 @@ def implied_volatility(
                 np.float64(yield_value),
             ),
             np.sqrt(np.float64(time_value)),
-            clamp=True,
+            bounds=(lower_bound, upper_bound),
         )
 
     def solve_price(sigma: float) -> float:

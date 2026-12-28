@@ -23,7 +23,11 @@ from typing import Protocol, TypeAlias
 
 import numpy as np
 
-from quant_pricing._black import log_forward, precise_standardized
+from quant_pricing._black import (
+    _ATM_ROOT_FRACTION,
+    log_forward,
+    precise_standardized,
+)
 from quant_pricing.black_scholes import OptionType, value_and_greeks
 from quant_pricing.conventions import utc_timestamp, year_fraction
 from quant_pricing.exceptions import InputValidationError
@@ -177,7 +181,8 @@ def advanced_greeks(
         d1 = x / width + 0.5 * width
         d2 = x / width - 0.5 * width
         if isfinite(width) and (
-            min(abs(d1), abs(d2)) <= width * (2.0**-5 if spot == strike else 2.0**-12)
+            min(abs(d1), abs(d2))
+            <= width * (_ATM_ROOT_FRACTION if spot == strike else 2.0**-12)
             or width < 2.0**-1022
             or (spot == strike and rate != dividend_yield and abs(x) < 2.0**-1022)
         ):
