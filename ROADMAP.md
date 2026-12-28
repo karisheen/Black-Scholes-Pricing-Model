@@ -239,8 +239,10 @@ stress behavior; they do not establish real-world strategy profitability.
 Evidence boundary for the milestones below: [P2/P3 decisions and recorded
 checks](IMPLEMENTATION_SUMMARY.md), the [public interfaces](README.md), and
 the named source/tests establish reusable components, not strategy validation.
-[Pricing benchmarks](BENCHMARKS.md) measure scalar versus batch valuation only;
-they do not measure event simulation, execution realism, or full-chain risk.
+[Pricing microbenchmarks](BENCHMARKS.md) cover scalar/broadcast pricing, scalar IV,
+synthetic quote reports, signed portfolio scenarios, and hedge-grid preparation.
+These workload-specific timings do not validate strategies or measure end-to-end
+event simulation, execution realism, or full-chain risk.
 Observed P5.19a results and their limitations belong in
 [the hedging research report](docs/hedging-research.md), using the frozen
 [experiment specification](examples/hedging_experiment.json). Do not infer
